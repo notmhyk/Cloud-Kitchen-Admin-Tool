@@ -6,7 +6,14 @@ import os
 import re
 import requests
 import zipfile
-from PIL import Image
+from PIL import Image, ImageOps
+
+# Register HEIC/HEIF decoders if available
+try:
+    import pillow_heif
+    pillow_heif.register_heif_opener()
+except ImportError:
+    pass
 
 # Normalize string key for flexible header matching
 def normalize_key(val):
@@ -28,11 +35,21 @@ def download_and_save_image(url, output_path):
         }
         res = requests.get(url, headers=headers, timeout=25)
         if res.status_code == 200:
-            img = Image.open(io.BytesIO(res.content))
-            png_img = img.convert("RGBA")
-            os.makedirs(os.path.dirname(output_path), exist_ok=True)
-            png_img.save(output_path, format="PNG")
-            return True
+            with Image.open(io.BytesIO(res.content)) as orig_img:
+                img = ImageOps.exif_transpose(orig_img)
+                try:
+                    img.seek(0)
+                except Exception:
+                    pass
+                if img.mode == "CMYK":
+                    img = img.convert("RGB")
+                if img.mode in ("RGBA", "LA") or (img.mode == "P" and "transparency" in img.info):
+                    png_img = img.convert("RGBA")
+                else:
+                    png_img = img.convert("RGB")
+                os.makedirs(os.path.dirname(output_path), exist_ok=True)
+                png_img.save(output_path, format="PNG", optimize=True)
+                return True
     except Exception as e:
         print(f"Error downloading image {url}: {e}")
     return False
@@ -133,7 +150,7 @@ def process_create_new_menu(uploaded_file):
 
     template_path = os.path.join("newmenu", "temp.csv")
     if not os.path.exists(template_path):
-        st.error("❌ Template file `newmenu/temp.csv` not found in project directory!")
+        st.error("Template file `newmenu/temp.csv` not found in project directory!")
         return None, None, None, 0
         
     # Read temp.csv using csv.reader to preserve exact Row 1 (Headers) and Row 2 (Instructions)
@@ -141,7 +158,7 @@ def process_create_new_menu(uploaded_file):
         reader = list(csv.reader(f))
         
     if len(reader) < 2:
-        st.error("❌ Invalid template file in `newmenu/temp.csv`. Must have at least 2 rows!")
+        st.error("Invalid template file in `newmenu/temp.csv`. Must have at least 2 rows!")
         return None, None, None, 0
         
     temp_headers = reader[0]       # Row 1: Column Names
@@ -151,7 +168,7 @@ def process_create_new_menu(uploaded_file):
     try:
         uploaded_df = pd.read_csv(uploaded_file)
     except Exception as e:
-        st.error(f"❌ Error reading uploaded CSV: {e}")
+        st.error(f"Error reading uploaded CSV: {e}")
         return None, None, None, 0
         
     uploaded_cols = list(uploaded_df.columns)
@@ -165,7 +182,7 @@ def process_create_new_menu(uploaded_file):
         column_mapping[t_col] = matched_col
         mapping_info.append({
             "Template Column (temp.csv)": t_col,
-            "Matched Uploaded Column": matched_col if matched_col else "❌ (Left Blank for Data Rows)"
+            "Matched Uploaded Column": matched_col if matched_col else "(Left Blank for Data Rows)"
         })
         
     # Skip Row 2 of the uploaded CSV (index 0 of uploaded_df, since Row 1 is header)
@@ -213,7 +230,7 @@ def process_create_new_menu(uploaded_file):
     
     for idx, (_, row) in enumerate(data_df.iterrows(), start=1):
         if total_items > 0:
-            status_text.text(f"⏳ Processing item {idx} of {total_items} (Downloading images to newmenu/images/)...")
+            status_text.text(f"Processing item {idx} of {total_items} (Downloading images to newmenu/images/)...")
             progress_bar.progress(idx / total_items)
             
         item_name_val = str(row[item_name_col]).strip() if (item_name_col and item_name_col in row and pd.notna(row[item_name_col])) else f"item_{idx}"
@@ -265,7 +282,7 @@ def process_create_new_menu(uploaded_file):
     return zip_bytes, pd.DataFrame(mapping_info), output_rows, downloaded_count
 
 def add_new_menu_page():
-    st.title("🍽️ Add New Menu")
+    st.title("Add New Menu")
     st.markdown("Upload your existing menu CSV file to download image URLs as `.png` files into `newmenu/images/` and generate a complete **newmenu** ZIP package.")
     st.divider()
     
@@ -280,7 +297,7 @@ def add_new_menu_page():
         )
         
         if uploaded_menu_file is not None:
-            st.success(f"✅ Existing menu file uploaded: **{uploaded_menu_file.name}**")
+            st.success(f"Existing menu file uploaded: **{uploaded_menu_file.name}**")
             
             try:
                 preview_df = pd.read_csv(uploaded_menu_file)
@@ -294,13 +311,13 @@ def add_new_menu_page():
                     st.metric("File Size", f"{uploaded_menu_file.size / 1024:.1f} KB")
                     
                 st.divider()
-                st.subheader("📋 Uploaded Existing Menu Preview")
+                st.subheader("Uploaded Existing Menu Preview")
                 st.dataframe(preview_df, use_container_width=True, hide_index=True)
                 
                 st.divider()
                 
                 # Action Button: Create New Menu
-                if st.button("✨ Create New Menu", type="primary", use_container_width=True, key="btn_create_menu"):
+                if st.button("Create New Menu", type="primary", use_container_width=True, key="btn_create_menu"):
                     uploaded_menu_file.seek(0)
                     zip_bytes, df_mapping, output_rows, downloaded_count = process_create_new_menu(uploaded_menu_file)
                     
@@ -309,23 +326,23 @@ def add_new_menu_page():
                         st.session_state["created_menu_mapping"] = df_mapping
                         st.session_state["created_menu_rows"] = output_rows
                         st.session_state["downloaded_count"] = downloaded_count
-                        st.success(f"🎉 New Menu created successfully! Downloaded **{downloaded_count}** image(s) to `newmenu/images/`.")
+                        st.success(f"New Menu created successfully! Downloaded **{downloaded_count}** image(s) to `newmenu/images/`.")
             except Exception as e:
-                st.error(f"❌ Error previewing uploaded file: {e}")
+                st.error(f"Error previewing uploaded file: {e}")
                 
         # Display Created Menu Result if present in session state
         if "created_menu_zip" in st.session_state:
             st.divider()
-            st.subheader("🎯 Column Mapping Summary")
+            st.subheader("Column Mapping Summary")
             st.dataframe(st.session_state["created_menu_mapping"], use_container_width=True, hide_index=True)
             
             st.divider()
-            st.subheader("🖼️ Image Download Status")
-            st.success(f"🖼️ Downloaded **{st.session_state.get('downloaded_count', 0)}** `.png` image file(s) into `images/`!")
+            st.subheader("Image Download Status")
+            st.success(f"Downloaded **{st.session_state.get('downloaded_count', 0)}** `.png` image file(s) into `images/`!")
             
             st.divider()
-            st.subheader("👁️ Generated Menu Preview (`temp.csv` structure)")
-            st.info("ℹ️ Rows 1 and 2 of `temp.csv` are strictly preserved. Photo 1 column now contains `[Itemname].png` filename text.")
+            st.subheader("Generated Menu Preview (`temp.csv` structure)")
+            st.info("Rows 1 and 2 of `temp.csv` are strictly preserved. Photo 1 column now contains `[Itemname].png` filename text.")
             
             output_rows = st.session_state["created_menu_rows"]
             headers = output_rows[0]
@@ -334,9 +351,9 @@ def add_new_menu_page():
             st.dataframe(df_preview_result, use_container_width=True, hide_index=True)
             
             st.divider()
-            st.subheader("📦 Download Complete New Menu Package")
+            st.subheader("Download Complete New Menu Package")
             st.download_button(
-                label="📦 Download New Menu Package (.zip)",
+                label="Download New Menu Package (.zip)",
                 data=st.session_state["created_menu_zip"],
                 file_name="new_menu_package.zip",
                 mime="application/zip",
@@ -346,7 +363,7 @@ def add_new_menu_page():
             )
             
     with col_side:
-        st.subheader("ℹ️ Instructions & Rules")
+        st.subheader("Instructions & Rules")
         st.info("""
         **Rules & Package Downloads:**
         1. **Pre-Clean Slate**: Clicking 'Create New Menu' automatically purges all old images and resets `temp.csv` to Rows 1 & 2 first.
@@ -359,7 +376,7 @@ def add_new_menu_page():
 if __name__ == "__main__":
     st.set_page_config(
         page_title="Add New Menu - AirKitchen",
-        page_icon="🍽️",
+        page_icon=None,
         layout="wide"
     )
     add_new_menu_page()

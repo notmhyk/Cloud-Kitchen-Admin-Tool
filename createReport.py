@@ -4,11 +4,56 @@ import os
 import io
 import openpyxl
 import base64
+import json
+import re
+import unicodedata
 from openpyxl.utils import get_column_letter
 
 # Helper function to normalize strings for robust mapping
 def normalize_name(val):
-    return str(val).strip().lower()
+    if val is None or pd.isna(val):
+        return ""
+    s = str(val)
+    # Remove BOM, 'Â', non-breaking spaces (\xa0, \u00a0, \xc2\xa0)
+    s = s.replace('\ufeff', '').replace('Â', '').replace('\xa0', ' ')
+    # Normalize unicode (NFKD)
+    s = unicodedata.normalize('NFKD', s)
+    # Replace en-dashes, em-dashes, and special dash characters with standard hyphen '-'
+    s = re.sub(r'[\u2013\u2014\u2015\u2212]', '-', s)
+    # Lowercase and strip
+    s = s.lower().strip()
+    # Collapse consecutive whitespace
+    s = re.sub(r'\s+', ' ', s)
+    return s
+
+# Robust branch lookup with substring and keyword location fallback
+def lookup_branch(store_name, branch_map):
+    if not store_name or pd.isna(store_name):
+        return "Unassigned"
+    norm = normalize_name(store_name)
+    if not norm:
+        return "Unassigned"
+        
+    # 1. Direct match in mapping dictionary
+    if norm in branch_map:
+        return branch_map[norm]
+        
+    # 2. Substring match
+    for key_norm, branch in branch_map.items():
+        if key_norm and (key_norm in norm or norm in key_norm):
+            return branch
+            
+    # 3. Keyword location fallback
+    if "caloocan" in norm:
+        return "Caloocan City"
+    if any(k in norm for k in ["balibago", "angeles", "mabalacat", "jumbo jenra"]):
+        return "Angeles City"
+    if any(k in norm for k in ["san fernando", "fernando"]):
+        return "San Fernando City"
+    if any(k in norm for k in ["quezon city", "quezon", "qc"]):
+        return "Quezon City"
+
+    return "Unassigned"
 
 # Helper function to convert image file to base64 data URI for standalone HTML embedding
 def get_image_base64(img_path):
@@ -57,28 +102,98 @@ def parse_date_series(series):
         return series
     s_clean = series.astype(str).str.strip()
     
-    # Try parsing standard MM/DD/YYYY & ISO first
-    p1 = pd.to_datetime(s_clean, format='mixed', errors='coerce')
-    # Try parsing with dayfirst=True (DD/MM/YYYY)
-    p2 = pd.to_datetime(s_clean, dayfirst=True, format='mixed', errors='coerce')
+    # 1. Inspect date string tokens to check for unambiguous numbers (> 12)
+    sample_values = s_clean.dropna().head(100)
+    has_day_first_clue = False
+    has_month_first_clue = False
     
-    # Smart inspection: Check if days <= 7 (Week 1) exist in p1 vs p2
-    if not p1.dropna().empty and not p2.dropna().empty:
-        d1 = p1.dt.day.dropna()
-        d2 = p2.dt.day.dropna()
-        
-        # If p1 has days <= 7 (Week 1) while p2 does not, p1 is MM/DD/YYYY
-        if (d1 <= 7).any() and not (d2 <= 7).any():
-            return p1
-        # If p2 has days <= 7 (Week 1) while p1 does not, p2 is DD/MM/YYYY
-        if (d2 <= 7).any() and not (d1 <= 7).any():
-            return p2
-            
-    if p1.notna().sum() >= p2.notna().sum():
-        return p1
-    return p2
+    for val in sample_values:
+        match = re.match(r'^(\d{1,4})[/\-](\d{1,4})[/\-](\d{1,4})', str(val))
+        if match:
+            g1, g2 = int(match.group(1)), int(match.group(2))
+            if g1 > 1000:
+                break
+            if g1 > 12:
+                has_day_first_clue = True
+                break
+            if g2 > 12:
+                has_month_first_clue = True
+                break
+
+    if has_day_first_clue:
+        return pd.to_datetime(s_clean, dayfirst=True, format='mixed', errors='coerce')
+    if has_month_first_clue:
+        return pd.to_datetime(s_clean, dayfirst=False, format='mixed', errors='coerce')
+
+    # 2. Compare candidate dayfirst vs monthfirst parsings when all numbers <= 12
+    p_dayfirst = pd.to_datetime(s_clean, dayfirst=True, format='mixed', errors='coerce')
+    p_monthfirst = pd.to_datetime(s_clean, dayfirst=False, format='mixed', errors='coerce')
+
+    valid_df = p_dayfirst.dropna()
+    valid_mf = p_monthfirst.dropna()
+
+    if not valid_df.empty and not valid_mf.empty:
+        months_df = valid_df.dt.month.nunique()
+        months_mf = valid_mf.dt.month.nunique()
+        days_df = valid_df.dt.day.nunique()
+        days_mf = valid_mf.dt.day.nunique()
+
+        # In realistic transactions exported for 1-2 months:
+        # monthfirst falsely turns days 1..12 into 12 distinct months with only 1 day.
+        if months_mf > months_df and days_df > days_mf:
+            return p_dayfirst
+        if months_df > months_mf and days_mf > days_df:
+            return p_monthfirst
+
+        # In the Philippines (Grab & Foodpanda CSVs), default standard is DD/MM/YYYY
+        return p_dayfirst
+
+    if p_dayfirst.notna().sum() >= p_monthfirst.notna().sum():
+        return p_dayfirst
+    return p_monthfirst
 
 # Load branch mappings from mapping/mapping proj.csv if available
+# Extract formatted Month Year string (e.g., "September 2026") from date value
+def extract_month_key(dt_val):
+    if dt_val is None or pd.isna(dt_val):
+        return None
+    try:
+        month_names = {1: 'January', 2: 'February', 3: 'March', 4: 'April', 
+                      5: 'May', 6: 'June', 7: 'July', 8: 'August',
+                      9: 'September', 10: 'October', 11: 'November', 12: 'December'}
+        return f"{month_names[dt_val.month]} {dt_val.year}"
+    except Exception:
+        return None
+
+# Get chronologically sorted list of unique months present in a dataframe
+def get_available_months(df, date_col):
+    if df is None or df.empty or date_col not in df.columns:
+        return []
+    try:
+        valid_dates = pd.to_datetime(df[date_col].dropna(), errors='coerce').dropna()
+        if valid_dates.empty:
+            return []
+        periods = sorted(valid_dates.dt.to_period('M').unique())
+        month_names = {1: 'January', 2: 'February', 3: 'March', 4: 'April', 
+                      5: 'May', 6: 'June', 7: 'July', 8: 'August',
+                      9: 'September', 10: 'October', 11: 'November', 12: 'December'}
+        return [f"{month_names[p.month]} {p.year}" for p in periods]
+    except Exception:
+        return []
+
+# Chronologically sort a list of formatted Month Year strings (e.g. ['July 2026', 'August 2026'])
+def sort_month_keys_chronologically(month_keys):
+    if not month_keys:
+        return []
+    def parse_key(m_str):
+        try:
+            return pd.to_datetime(m_str, format='%B %Y')
+        except Exception:
+            return pd.Timestamp.min
+    unique_keys = list(dict.fromkeys(month_keys))
+    return sorted(unique_keys, key=parse_key)
+
+
 def load_branch_mappings():
     mapping_file = os.path.join("mapping", "mapping proj.csv")
     grab_map = {}
@@ -163,7 +278,8 @@ def process_grab_data(uploaded_files, grab_branch_map):
                 return None
             
         df['Week'] = df[date_col].apply(get_week)
-        df['Branch'] = df[merchant_col].apply(lambda x: grab_branch_map.get(normalize_name(x), "Unassigned"))
+        df['Month_Year'] = df[date_col].apply(extract_month_key)
+        df['Branch'] = df[merchant_col].apply(lambda x: lookup_branch(x, grab_branch_map))
         return df, date_col, merchant_col, net_sales_col
         
     return None, None, None, None
@@ -244,25 +360,38 @@ def process_panda_data(uploaded_file, panda_branch_map):
                 return None
             
         df_panda['Week'] = df_panda[date_col_panda].apply(get_week)
-        df_panda['Branch'] = df_panda[outlet_col].apply(lambda x: panda_branch_map.get(normalize_name(x), "Unassigned"))
+        df_panda['Month_Year'] = df_panda[date_col_panda].apply(extract_month_key)
+        df_panda['Branch'] = df_panda[outlet_col].apply(lambda x: lookup_branch(x, panda_branch_map))
         return df_panda, date_col_panda, outlet_col, sales_col_panda, orders_col
         
     return None, None, None, None, None
 
-# Build raw store-level Grab summary dataframe
-def build_raw_grab_summary(df, date_col, merchant_col, net_sales_col):
+# Build raw store-level Grab summary dataframe with optional selected_month filter
+def build_raw_grab_summary(df, date_col, merchant_col, net_sales_col, selected_month=None):
     if df is None or df.empty or date_col not in df.columns:
+        return pd.DataFrame(columns=['Branch', 'Merchant', 'Total Net Sales', 'Total Transactions'])
+
+    df_work = df.copy()
+    if 'Month_Year' not in df_work.columns:
+        df_work['Month_Year'] = df_work[date_col].apply(extract_month_key)
+
+    if selected_month and selected_month != "ALL" and selected_month != "All Months (Separate Tables per Month)":
+        df_work = df_work[df_work['Month_Year'] == selected_month]
+
+    if df_work.empty:
         return pd.DataFrame(columns=['Branch', 'Merchant', 'Total Net Sales', 'Total Transactions'])
 
     month_names = {1: 'January', 2: 'February', 3: 'March', 4: 'April', 
                   5: 'May', 6: 'June', 7: 'July', 8: 'August',
                   9: 'September', 10: 'October', 11: 'November', 12: 'December'}
-    valid_months = df[date_col].dt.month.dropna()
+    valid_months = df_work[date_col].dt.month.dropna()
     month_name = month_names[int(valid_months.mode()[0])] if not valid_months.empty else "Month"
+    if selected_month and selected_month not in ["ALL", "All Months (Separate Tables per Month)"]:
+        month_name = selected_month.split()[0]
     
-    pivot_sales = df.pivot_table(index=[merchant_col, 'Branch'], columns='Week', values=net_sales_col, aggfunc='sum', fill_value=0)
+    pivot_sales = df_work.pivot_table(index=[merchant_col, 'Branch'], columns='Week', values=net_sales_col, aggfunc='sum', fill_value=0)
     
-    df_count = df.copy()
+    df_count = df_work.copy()
     df_count['trans_cnt'] = 1
     pivot_trans = df_count.pivot_table(index=[merchant_col, 'Branch'], columns='Week', values='trans_cnt', aggfunc='sum', fill_value=0)
     
@@ -286,19 +415,31 @@ def build_raw_grab_summary(df, date_col, merchant_col, net_sales_col):
     res.rename(columns={merchant_col: 'Merchant'}, inplace=True)
     return res
 
-# Build raw store-level FoodPanda summary dataframe
-def build_raw_panda_summary(df_panda, date_col_panda, outlet_col, sales_col_panda, orders_col):
+# Build raw store-level FoodPanda summary dataframe with optional selected_month filter
+def build_raw_panda_summary(df_panda, date_col_panda, outlet_col, sales_col_panda, orders_col, selected_month=None):
     if df_panda is None or df_panda.empty or date_col_panda not in df_panda.columns:
+        return pd.DataFrame(columns=['Branch', 'Outlet Name', 'Total Net Sales', 'Total Transactions'])
+
+    df_work = df_panda.copy()
+    if 'Month_Year' not in df_work.columns:
+        df_work['Month_Year'] = df_work[date_col_panda].apply(extract_month_key)
+
+    if selected_month and selected_month != "ALL" and selected_month != "All Months (Separate Tables per Month)":
+        df_work = df_work[df_work['Month_Year'] == selected_month]
+
+    if df_work.empty:
         return pd.DataFrame(columns=['Branch', 'Outlet Name', 'Total Net Sales', 'Total Transactions'])
 
     month_names = {1: 'January', 2: 'February', 3: 'March', 4: 'April', 
                   5: 'May', 6: 'June', 7: 'July', 8: 'August',
                   9: 'September', 10: 'October', 11: 'November', 12: 'December'}
-    valid_months = df_panda[date_col_panda].dt.month.dropna()
+    valid_months = df_work[date_col_panda].dt.month.dropna()
     month_name = month_names[int(valid_months.mode()[0])] if not valid_months.empty else "Month"
+    if selected_month and selected_month not in ["ALL", "All Months (Separate Tables per Month)"]:
+        month_name = selected_month.split()[0]
     
-    pivot_sales = df_panda.pivot_table(index=[outlet_col, 'Branch'], columns='Week', values=sales_col_panda, aggfunc='sum', fill_value=0)
-    pivot_orders = df_panda.pivot_table(index=[outlet_col, 'Branch'], columns='Week', values=orders_col, aggfunc='sum', fill_value=0)
+    pivot_sales = df_work.pivot_table(index=[outlet_col, 'Branch'], columns='Week', values=sales_col_panda, aggfunc='sum', fill_value=0)
+    pivot_orders = df_work.pivot_table(index=[outlet_col, 'Branch'], columns='Week', values=orders_col, aggfunc='sum', fill_value=0)
     
     week_order = ['Week 1', 'Week 2', 'Week 3', 'Week 4']
     existing_weeks = [w for w in week_order if w in pivot_sales.columns]
@@ -320,8 +461,8 @@ def build_raw_panda_summary(df_panda, date_col_panda, outlet_col, sales_col_pand
     res.rename(columns={outlet_col: 'Outlet Name'}, inplace=True)
     return res
 
-# Helper to build Grab summary table with Branch column and Overall Total row
-def build_grab_summary_table(df, date_col, merchant_col, net_sales_col, selected_branch):
+# Helper to build Grab summary table with Branch column, optional selected_month filter, and Overall Total row
+def build_grab_summary_table(df, date_col, merchant_col, net_sales_col, selected_branch, selected_month=None):
     if df is None or df.empty:
         return pd.DataFrame(columns=['Branch', 'Merchant', 'Total Net Sales', 'Total Transactions'])
         
@@ -333,8 +474,11 @@ def build_grab_summary_table(df, date_col, merchant_col, net_sales_col, selected
     if filtered.empty:
         return pd.DataFrame(columns=['Branch', 'Merchant', 'Total Net Sales', 'Total Transactions'])
         
-    res = build_raw_grab_summary(filtered, date_col, merchant_col, net_sales_col)
+    res = build_raw_grab_summary(filtered, date_col, merchant_col, net_sales_col, selected_month=selected_month)
     
+    if res.empty:
+        return pd.DataFrame(columns=['Branch', 'Merchant', 'Total Net Sales', 'Total Transactions'])
+
     total_row = {'Branch': 'Overall Total', 'Merchant': 'All Stores'}
     for c in res.columns:
         if c not in ['Branch', 'Merchant']:
@@ -344,8 +488,8 @@ def build_grab_summary_table(df, date_col, merchant_col, net_sales_col, selected
     final_table = pd.concat([res, df_total_row], ignore_index=True)
     return final_table
 
-# Helper to build FoodPanda summary table with Branch column and Overall Total row
-def build_panda_summary_table(df_panda, date_col_panda, outlet_col, sales_col_panda, orders_col, selected_branch):
+# Helper to build FoodPanda summary table with Branch column, optional selected_month filter, and Overall Total row
+def build_panda_summary_table(df_panda, date_col_panda, outlet_col, sales_col_panda, orders_col, selected_branch, selected_month=None):
     if df_panda is None or df_panda.empty:
         return pd.DataFrame(columns=['Branch', 'Outlet Name', 'Total Net Sales', 'Total Transactions'])
         
@@ -357,8 +501,11 @@ def build_panda_summary_table(df_panda, date_col_panda, outlet_col, sales_col_pa
     if filtered.empty:
         return pd.DataFrame(columns=['Branch', 'Outlet Name', 'Total Net Sales', 'Total Transactions'])
         
-    res = build_raw_panda_summary(filtered, date_col_panda, outlet_col, sales_col_panda, orders_col)
+    res = build_raw_panda_summary(filtered, date_col_panda, outlet_col, sales_col_panda, orders_col, selected_month=selected_month)
     
+    if res.empty:
+        return pd.DataFrame(columns=['Branch', 'Outlet Name', 'Total Net Sales', 'Total Transactions'])
+
     total_row = {'Branch': 'Overall Total', 'Outlet Name': 'All Stores'}
     for c in res.columns:
         if c not in ['Branch', 'Outlet Name']:
@@ -369,10 +516,11 @@ def build_panda_summary_table(df_panda, date_col_panda, outlet_col, sales_col_pa
     return final_table
 
 # Generate Single Sheet Combined Excel Workbook (.xlsx)
-def generate_single_sheet_excel_bytes(grab_tbl, panda_tbl, selected_branch):
+def generate_single_sheet_excel_bytes(grab_tbl, panda_tbl, selected_branch, sheet_title="Grab & FoodPanda Summary"):
     wb = openpyxl.Workbook()
     ws = wb.active
-    ws.title = "Grab & FoodPanda Summary"
+    clean_title = re.sub(r'[\\/*?:\[\]]', '', str(sheet_title))[:31].strip() or "Summary"
+    ws.title = clean_title
     ws.views.sheetView[0].showGridLines = True
     
     header_font = openpyxl.styles.Font(bold=True, color="FFFFFF", size=11)
@@ -465,10 +613,10 @@ def build_combined_side_by_side_preview(grab_tbl, panda_tbl):
         
     blank_cols = pd.DataFrame({'  ': [''] * max_len, '   ': [''] * max_len})
     
-    # Create clear MultiIndex headers: "🛵 GRAB SUMMARY" vs "🐼 FOODPANDA SUMMARY"
-    g_tuples = [("🛵 GRAB SUMMARY", col) for col in g_formatted.columns]
+    # Create clear MultiIndex headers: "GRAB SUMMARY" vs "FOODPANDA SUMMARY"
+    g_tuples = [("GRAB SUMMARY", col) for col in g_formatted.columns]
     b_tuples = [(" ", col) for col in blank_cols.columns]
-    p_tuples = [("🐼 FOODPANDA SUMMARY", col) for col in p_formatted.columns]
+    p_tuples = [("FOODPANDA SUMMARY", col) for col in p_formatted.columns]
     
     g_formatted.columns = pd.MultiIndex.from_tuples(g_tuples)
     blank_cols.columns = pd.MultiIndex.from_tuples(b_tuples)
@@ -508,48 +656,128 @@ def generate_combined_csv_bytes(grab_table, panda_table, selected_branch):
     return (csv_header + csv_body).encode('utf-8')
 
 # Generate Executive Interactive HTML Web Page (.html) bytes
-def generate_interactive_html_report_bytes(grab_raw_df, panda_raw_df, g_date, p_date, g_merch, p_outlet, g_sales, p_sales, p_orders):
-    g_summary_all = build_raw_grab_summary(grab_raw_df, g_date, g_merch, g_sales)
-    p_summary_all = build_raw_panda_summary(panda_raw_df, p_date, p_outlet, p_sales, p_orders)
+def generate_interactive_html_report_bytes(
+    grab_raw_df=None,
+    panda_raw_df=None,
+    g_date='Date',
+    p_date='Date',
+    g_merch='Merchant',
+    p_outlet='Outlet Name',
+    g_sales='Net Sales',
+    p_sales='Net Sales',
+    p_orders='Orders',
+    report_mode='COMBINED',
+    initial_branch='ALL',
+    initial_month='ALL'
+):
+    from createReport import get_image_base64, build_raw_grab_summary, build_raw_panda_summary, get_available_months
 
-    g_records = g_summary_all.to_dict(orient="records") if not g_summary_all.empty else []
-    p_records = p_summary_all.to_dict(orient="records") if not p_summary_all.empty else []
+    def sort_month_keys_chronologically(month_keys):
+        if not month_keys:
+            return []
+        def parse_key(m_str):
+            try:
+                return pd.to_datetime(m_str, format='%B %Y')
+            except Exception:
+                return pd.Timestamp.min
+        unique_keys = list(dict.fromkeys(month_keys))
+        return sorted(unique_keys, key=parse_key)
 
-    g_branches = set(g_summary_all['Branch'].unique()) if 'Branch' in g_summary_all.columns else set()
-    p_branches = set(p_summary_all['Branch'].unique()) if 'Branch' in p_summary_all.columns else set()
-    all_branches = sorted(list(g_branches.union(p_branches)))
+    g_months = get_available_months(grab_raw_df, g_date) if (report_mode in ['COMBINED', 'GRAB'] and grab_raw_df is not None) else []
+    p_months = get_available_months(panda_raw_df, p_date) if (report_mode in ['COMBINED', 'PANDA'] and panda_raw_df is not None) else []
+    all_months = sort_month_keys_chronologically(g_months + p_months)
     
+    if not all_months:
+        all_months = ["Summary"]
+        
+    months_data = {}
+    all_branches_set = set()
+    
+    for m in all_months:
+        m_filter = None if m == "Summary" else m
+        g_sub = build_raw_grab_summary(grab_raw_df, g_date, g_merch, g_sales, selected_month=m_filter) if (report_mode in ['COMBINED', 'GRAB'] and grab_raw_df is not None) else pd.DataFrame()
+        p_sub = build_raw_panda_summary(panda_raw_df, p_date, p_outlet, p_sales, p_orders, selected_month=m_filter) if (report_mode in ['COMBINED', 'PANDA'] and panda_raw_df is not None) else pd.DataFrame()
+        
+        if 'Branch' in g_sub.columns and not g_sub.empty:
+            all_branches_set.update(g_sub['Branch'].dropna().unique())
+        if 'Branch' in p_sub.columns and not p_sub.empty:
+            all_branches_set.update(p_sub['Branch'].dropna().unique())
+            
+        months_data[m] = {
+            'g_cols': list(g_sub.columns) if not g_sub.empty else [],
+            'g_records': g_sub.to_dict(orient="records") if not g_sub.empty else [],
+            'p_cols': list(p_sub.columns) if not p_sub.empty else [],
+            'p_records': p_sub.to_dict(orient="records") if not p_sub.empty else []
+        }
+        
+    all_branches = sorted(list(all_branches_set))
     if 'Unassigned' in all_branches:
         all_branches.remove('Unassigned')
         all_branches.append('Unassigned')
-
-    g_cols = list(g_summary_all.columns)
-    p_cols = list(p_summary_all.columns)
-
-    # Base64 logo URIs for self-contained HTML rendering
+        
     airkitchen_b64 = get_image_base64(os.path.join("images", "AirKitchen.jpg"))
     grab_b64 = get_image_base64(os.path.join("images", "grab.jpg"))
     panda_b64 = get_image_base64(os.path.join("images", "foodpanda.jpg"))
 
-    header_logo_html = f'<img src="{airkitchen_b64}" class="logo-img" alt="AirKitchen" />' if airkitchen_b64 else '<span class="logo-text">📊</span>'
-    grab_logo_html = f'<img src="{grab_b64}" class="card-icon" alt="Grab" />' if grab_b64 else '🛵'
-    panda_logo_html = f'<img src="{panda_b64}" class="card-icon" alt="FoodPanda" />' if panda_b64 else '🐼'
+    header_logo_html = f'<img src="{airkitchen_b64}" class="logo-img" alt="AirKitchen" />' if airkitchen_b64 else '<span class="logo-text">AirKitchen</span>'
+    grab_logo_html = f'<img src="{grab_b64}" class="card-icon" alt="Grab" />' if grab_b64 else ''
+    panda_logo_html = f'<img src="{panda_b64}" class="card-icon" alt="FoodPanda" />' if panda_b64 else ''
 
-    grab_mini_logo_html = f'<img src="{grab_b64}" class="mini-icon" alt="Grab" />' if grab_b64 else '🛵'
-    panda_mini_logo_html = f'<img src="{panda_b64}" class="mini-icon" alt="FoodPanda" />' if panda_b64 else '🐼'
+    grab_mini_logo_html = f'<img src="{grab_b64}" class="mini-icon" alt="Grab" />' if grab_b64 else ''
+    panda_mini_logo_html = f'<img src="{panda_b64}" class="mini-icon" alt="FoodPanda" />' if panda_b64 else ''
 
-    branch_options_html = "".join([f'<option value="{b}">{b}</option>' for b in all_branches])
-    
-    # Append Trend Line header column right after Total Transactions column
-    g_headers_html = "".join([f'<th>{c}</th>' for c in g_cols]) + '<th>Trend Line</th>'
-    p_headers_html = "".join([f'<th>{c}</th>' for c in p_cols]) + '<th>Trend Line</th>'
+    month_subtitle_suffix = f" • {initial_month}" if initial_month != "ALL" and initial_month != "All Months (Separate Tables per Month)" else ""
+
+    if report_mode == 'GRAB':
+        page_title = f"AirKitchen - Grab Executive Sales Summary Report{month_subtitle_suffix}"
+        header_title = "AirKitchen Grab Executive Summary Report"
+        header_subtitle = f"Interactive Grab Branch & Merchant Sales Summary{month_subtitle_suffix}"
+        badge_html = f'<span style="background: rgba(0, 133, 119, 0.2); color: #2dd4bf; border: 1px solid #008577; padding: 4px 12px; border-radius: 20px; font-size: 12px; font-weight: 700; display: inline-flex; align-items: center; gap: 6px;">{grab_mini_logo_html} Grab Only</span>'
+    elif report_mode == 'PANDA':
+        page_title = f"AirKitchen - FoodPanda Executive Sales Summary Report{month_subtitle_suffix}"
+        header_title = "AirKitchen FoodPanda Executive Summary Report"
+        header_subtitle = f"Interactive FoodPanda Branch & Outlet Sales Summary{month_subtitle_suffix}"
+        badge_html = f'<span style="background: rgba(215, 15, 100, 0.2); color: #f472b6; border: 1px solid #d70f64; padding: 4px 12px; border-radius: 20px; font-size: 12px; font-weight: 700; display: inline-flex; align-items: center; gap: 6px;">{panda_mini_logo_html} FoodPanda Only</span>'
+    else:
+        page_title = f"AirKitchen Pro - Executive Sales Summary Report{month_subtitle_suffix}"
+        header_title = "AirKitchen Executive Summary Report"
+        header_subtitle = f"Interactive Consolidated Grab & FoodPanda Branch Sales Summary{month_subtitle_suffix}"
+        badge_html = '<span style="background: rgba(56, 189, 248, 0.15); color: #38bdf8; border: 1px solid rgba(56, 189, 248, 0.4); padding: 4px 12px; border-radius: 20px; font-size: 12px; font-weight: 700; display: inline-flex; align-items: center; gap: 6px;">Consolidated Report</span>'
+
+    branch_options_html = "".join([f'<option value="{b}"{" selected" if b == initial_branch else ""}>{b}</option>' for b in all_branches])
+    all_selected = " selected" if (initial_branch == "ALL" or initial_branch not in all_branches) else ""
+
+    month_options_html = "".join([f'<option value="{m}"{" selected" if m == initial_month else ""}>{m} Only</option>' for m in all_months])
+    month_filter_html = f"""
+            <div class="filter-group" style="background: rgba(56, 189, 248, 0.08); padding: 4px 10px; border-radius: 8px; border: 1px solid rgba(56, 189, 248, 0.3);">
+                <label for="monthSelect" style="color: #38bdf8; font-weight: 700;">Month View:</label>
+                <select id="monthSelect" class="filter-select" onchange="renderReport()">
+                    <option value="ALL"{" selected" if initial_month in ["ALL", "All Months (Separate Tables per Month)"] or initial_month not in all_months else ""}>View All Months in 1 Display (Multi-Table)</option>
+                    {month_options_html}
+                </select>
+            </div>
+    """ if len(all_months) > 1 else ""
+
+    view_filter_html = """
+            <div class="filter-group">
+                <label for="viewSelect">View:</label>
+                <select id="viewSelect" class="filter-select" onchange="renderReport()">
+                    <option value="BOTH">Both Tables (Default)</option>
+                    <option value="GRAB">Grab Only</option>
+                    <option value="PANDA">FoodPanda Only</option>
+                </select>
+            </div>
+    """ if report_mode == "COMBINED" else ""
+
+    months_data_json = json.dumps(months_data)
+    all_months_json = json.dumps(all_months)
 
     html_content = f"""<!DOCTYPE html>
 <html lang="en">
 <head>
     <meta charset="UTF-8">
     <meta name="viewport" content="width=device-width, initial-scale=1.0">
-    <title>AirKitchen Pro - Executive Sales Summary Report</title>
+    <title>{page_title}</title>
     <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700;800&display=swap" rel="stylesheet">
     <style>
         :root {{
@@ -609,90 +837,145 @@ def generate_interactive_html_report_bytes(grab_raw_df, panda_raw_df, g_date, p_
         }}
         .controls-box {{
             display: flex;
-            align-items: center;
             gap: 16px;
+            align-items: center;
             flex-wrap: wrap;
         }}
         .filter-group {{
             display: flex;
             align-items: center;
-            gap: 10px;
-            background: #0f172a;
-            padding: 8px 14px;
-            border-radius: 10px;
-            border: 1px solid #334155;
+            gap: 8px;
         }}
         .filter-group label {{
             font-size: 13px;
-            font-weight: 700;
-            color: #38bdf8;
+            font-weight: 600;
+            color: var(--text-muted);
         }}
         .filter-select {{
-            background-color: #1e293b;
+            background-color: #0f172a;
             color: #ffffff;
-            border: 1px solid #475569;
-            padding: 8px 14px;
+            border: 1px solid var(--border-color);
+            padding: 9px 16px;
             border-radius: 8px;
             font-size: 13px;
             font-weight: 600;
             outline: none;
             cursor: pointer;
-            transition: all 0.2s;
+            transition: all 0.2s ease;
         }}
-        .filter-select:hover {{
+        .filter-select:hover, .filter-select:focus {{
             border-color: #38bdf8;
+            box-shadow: 0 0 0 2px rgba(56, 189, 248, 0.2);
         }}
 
-        /* SUMMARY METRICS SECTION BEFORE TABLES */
-        .summary-metrics-container {{
+        /* GRAND CONSOLIDATED BANNER */
+        .grand-banner {{
+            background: linear-gradient(135deg, rgba(30, 41, 59, 0.9) 0%, rgba(15, 23, 42, 0.9) 100%);
+            border: 1.5px solid rgba(56, 189, 248, 0.4);
+            border-radius: 14px;
+            padding: 20px 24px;
             margin-bottom: 28px;
+            box-shadow: 0 10px 30px -5px rgba(0, 0, 0, 0.5);
+        }}
+        .grand-banner-header {{
+            display: flex;
+            justify-content: space-between;
+            align-items: center;
+            margin-bottom: 16px;
+            flex-wrap: wrap;
+            gap: 10px;
+        }}
+        .grand-banner-title {{
+            font-size: 16px;
+            font-weight: 800;
+            color: #38bdf8;
+            display: flex;
+            align-items: center;
+            gap: 8px;
+            text-transform: uppercase;
+            letter-spacing: 0.5px;
+        }}
+        .grand-banner-badge {{
+            background: rgba(56, 189, 248, 0.15);
+            color: #38bdf8;
+            border: 1px solid rgba(56, 189, 248, 0.3);
+            padding: 3px 10px;
+            border-radius: 12px;
+            font-size: 12px;
+            font-weight: 700;
+        }}
+
+        /* MONTH SECTION STYLES */
+        .month-section {{
+            margin-bottom: 36px;
+            background: rgba(15, 23, 42, 0.5);
+            border: 1px solid rgba(51, 65, 85, 0.8);
+            border-radius: 16px;
+            padding: 22px;
+            box-shadow: 0 12px 30px -8px rgba(0, 0, 0, 0.5);
+        }}
+        .month-section-header {{
+            display: flex;
+            justify-content: space-between;
+            align-items: center;
+            padding-bottom: 16px;
+            margin-bottom: 18px;
+            border-bottom: 1px solid var(--border-color);
+            flex-wrap: wrap;
+            gap: 10px;
+        }}
+        .month-title {{
+            display: flex;
+            align-items: center;
+            gap: 10px;
+        }}
+        .month-title h2 {{
+            font-size: 18px;
+            font-weight: 800;
+            color: #ffffff;
+            letter-spacing: -0.3px;
+        }}
+        .month-badge {{
+            background: linear-gradient(135deg, #0284c7 0%, #0369a1 100%);
+            color: #ffffff;
+            padding: 4px 14px;
+            border-radius: 20px;
+            font-size: 12px;
+            font-weight: 700;
+            letter-spacing: 0.5px;
+            box-shadow: 0 2px 8px rgba(2, 132, 199, 0.4);
+        }}
+
+        /* SUMMARY METRICS SECTION */
+        .summary-metrics-container {{
+            margin-bottom: 20px;
         }}
         .primary-metrics {{
             display: grid;
-            grid-template-columns: repeat(4, 1fr);
-            gap: 18px;
-            margin-bottom: 20px;
-            transition: all 0.3s ease;
-        }}
-        @media (max-width: 1024px) {{
-            .primary-metrics {{ grid-template-columns: repeat(2, 1fr); }}
-        }}
-        @media (max-width: 550px) {{
-            .primary-metrics {{ grid-template-columns: 1fr; }}
+            gap: 16px;
+            margin-bottom: 16px;
         }}
         .metric-box {{
-            background: linear-gradient(135deg, #1e293b 0%, #0f172a 100%);
+            background-color: var(--card-bg);
             border: 1px solid var(--border-color);
             border-radius: 12px;
-            padding: 18px 16px;
-            text-align: center;
-            box-shadow: 0 4px 6px rgba(0,0,0,0.2);
-            transition: all 0.2s;
+            padding: 16px 20px;
+            box-shadow: 0 4px 15px rgba(0, 0, 0, 0.2);
+            transition: transform 0.2s ease, border-color 0.2s ease;
         }}
-        .grab-metric-box {{
-            border-color: var(--grab-theme) !important;
-        }}
-        .panda-metric-box {{
-            border-color: var(--panda-theme) !important;
+        .metric-box:hover {{
+            transform: translateY(-2px);
+            border-color: #475569;
         }}
         .metric-box label {{
             font-size: 12px;
             font-weight: 700;
-            color: var(--text-muted);
             text-transform: uppercase;
-            letter-spacing: 0.6px;
+            letter-spacing: 0.5px;
+            color: var(--text-muted);
             display: flex;
             align-items: center;
-            justify-content: center;
             gap: 6px;
-        }}
-        .mini-icon {{
-            height: 18px;
-            width: 18px;
-            border-radius: 4px;
-            object-fit: contain;
-            display: inline-block;
-            vertical-align: middle;
         }}
         .metric-box .val {{
             font-size: 24px;
@@ -700,174 +983,199 @@ def generate_interactive_html_report_bytes(grab_raw_df, panda_raw_df, g_date, p_
             color: #38bdf8;
             margin-top: 6px;
         }}
-        .grab-val {{ color: #2dd4bf !important; }}
-        .panda-val {{ color: #f472b6 !important; }}
+        .grab-metric-box {{
+            border-left: 4px solid #008577;
+        }}
+        .grab-val {{
+            color: #2dd4bf !important;
+        }}
+        .panda-metric-box {{
+            border-left: 4px solid #d70f64;
+        }}
+        .panda-val {{
+            color: #f472b6 !important;
+        }}
 
         .weekly-metrics-section-title {{
-            font-size: 14px;
+            font-size: 13px;
             font-weight: 700;
-            color: #f1f5f9;
-            margin-bottom: 14px;
+            color: var(--text-muted);
+            text-transform: uppercase;
+            letter-spacing: 0.5px;
+            margin: 12px 0 10px 0;
             display: flex;
             align-items: center;
-            gap: 8px;
+            gap: 6px;
         }}
         .weekly-metrics-grid {{
             display: grid;
-            grid-template-columns: repeat(auto-fit, minmax(220px, 1fr));
-            gap: 16px;
+            grid-template-columns: repeat(auto-fit, minmax(190px, 1fr));
+            gap: 12px;
+            margin-bottom: 8px;
         }}
         .weekly-metric-card {{
-            background-color: #1e293b;
-            border: 1px solid #334155;
-            border-radius: 12px;
-            padding: 16px;
-            text-align: center;
-            box-shadow: 0 2px 4px rgba(0,0,0,0.15);
+            background: linear-gradient(135deg, #1e293b 0%, #172033 100%);
+            border: 1px solid var(--border-color);
+            border-radius: 10px;
+            padding: 12px 16px;
+            box-shadow: 0 3px 10px rgba(0, 0, 0, 0.15);
         }}
-        .weekly-metric-card .wm-title {{
-            font-size: 12px;
+        .wm-title {{
+            font-size: 11px;
             font-weight: 700;
             color: #94a3b8;
+            text-transform: uppercase;
+            letter-spacing: 0.4px;
         }}
-        .weekly-metric-card .wm-value {{
-            font-size: 20px;
+        .wm-value {{
+            font-size: 18px;
             font-weight: 800;
-            color: #22c55e;
-            margin-top: 4px;
+            color: #f8fafc;
+            margin: 4px 0 6px 0;
         }}
         .wm-sub {{
             display: flex;
-            justify-content: center;
             align-items: center;
             gap: 8px;
-            margin-top: 10px;
             font-size: 11px;
-            font-weight: 700;
+            font-weight: 600;
+            flex-wrap: wrap;
         }}
         .wm-grab-tag {{
-            background-color: #042f2e;
-            color: #5eead4;
-            padding: 4px 8px;
-            border-radius: 6px;
-            border: 1px solid #0f766e;
+            color: #2dd4bf;
+            background: rgba(0, 133, 119, 0.15);
+            padding: 2px 6px;
+            border-radius: 4px;
             display: inline-flex;
             align-items: center;
-            gap: 5px;
+            gap: 4px;
         }}
         .wm-panda-tag {{
-            background-color: #4c0519;
-            color: #fbcfe8;
-            padding: 4px 8px;
-            border-radius: 6px;
-            border: 1px solid #9f1239;
+            color: #f472b6;
+            background: rgba(215, 15, 100, 0.15);
+            padding: 2px 6px;
+            border-radius: 4px;
             display: inline-flex;
             align-items: center;
-            gap: 5px;
-        }}
-        .tag-icon {{
-            height: 14px;
-            width: 14px;
-            border-radius: 3px;
-            object-fit: contain;
-            vertical-align: text-bottom;
+            gap: 4px;
         }}
 
-        /* TABLES SECTION */
         .tables-grid {{
             display: grid;
-            grid-template-columns: 1fr 1fr;
-            gap: 28px;
-            transition: all 0.3s ease;
-        }}
-        @media (max-width: 1100px) {{
-            .tables-grid {{ grid-template-columns: 1fr !important; }}
+            gap: 20px;
+            align-items: start;
+            margin-top: 12px;
         }}
         .card {{
             background-color: var(--card-bg);
             border: 1px solid var(--border-color);
-            border-radius: 14px;
-            padding: 24px;
-            box-shadow: 0 4px 12px rgba(0, 0, 0, 0.25);
+            border-radius: 12px;
             overflow: hidden;
+            box-shadow: 0 4px 20px -2px rgba(0, 0, 0, 0.3);
         }}
         .card-header {{
-            padding-bottom: 16px;
-            margin-bottom: 18px;
-            border-bottom: 3px solid;
+            padding: 14px 20px;
             display: flex;
             align-items: center;
             justify-content: space-between;
         }}
-        .grab-card .card-header {{ border-color: var(--grab-theme); }}
-        .panda-card .card-header {{ border-color: var(--panda-theme); }}
-        
         .card-header h2 {{
-            font-size: 19px;
+            font-size: 14px;
             font-weight: 800;
-            letter-spacing: -0.3px;
+            letter-spacing: 0.5px;
             display: flex;
             align-items: center;
-            gap: 10px;
+            gap: 8px;
+            text-transform: uppercase;
+        }}
+        .grab-card .card-header {{
+            background: linear-gradient(90deg, #008577 0%, #005c52 100%);
+            color: #ffffff;
+        }}
+        .panda-card .card-header {{
+            background: linear-gradient(90deg, #d70f64 0%, #990a46 100%);
+            color: #ffffff;
         }}
         .card-icon {{
-            height: 32px;
-            width: 32px;
-            border-radius: 6px;
-            object-fit: contain;
+            height: 22px;
+            width: auto;
+            border-radius: 4px;
+            vertical-align: middle;
         }}
-        .grab-card h2 {{ color: #2dd4bf; }}
-        .panda-card h2 {{ color: #f472b6; }}
-        
+        .mini-icon {{
+            height: 16px;
+            width: auto;
+            border-radius: 3px;
+            vertical-align: middle;
+        }}
+        .tag-icon {{
+            height: 12px;
+            width: auto;
+            border-radius: 2px;
+            vertical-align: middle;
+        }}
         .table-responsive {{
             overflow-x: auto;
+            max-height: 600px;
+        }}
+        .table-responsive::-webkit-scrollbar {{
+            width: 8px;
+            height: 8px;
+        }}
+        .table-responsive::-webkit-scrollbar-thumb {{
+            background: #475569;
+            border-radius: 4px;
+        }}
+        .table-responsive::-webkit-scrollbar-track {{
+            background: #1e293b;
         }}
         table {{
             width: 100%;
             border-collapse: collapse;
-            font-size: 13px;
-            text-align: center !important;
-            border: 1px solid var(--border-color);
+            font-size: 12.5px;
+            text-align: center;
+            white-space: nowrap;
         }}
-        th, td {{
-            text-align: center !important;
-            vertical-align: middle !important;
-            padding: 12px 14px;
-            border: 1px solid #334155;
-        }}
-        th {{
+        thead th {{
+            position: sticky;
+            top: 0;
+            z-index: 2;
+            padding: 10px 12px;
             font-weight: 700;
+            font-size: 11.5px;
             text-transform: uppercase;
-            font-size: 12px;
-            letter-spacing: 0.5px;
+            letter-spacing: 0.3px;
         }}
-        .grab-card th {{
-            background-color: var(--grab-theme);
+        .grab-card thead th {{
+            background-color: #005c52;
             color: #ffffff;
+            border-bottom: 2px solid #008577;
         }}
-        .panda-card th {{
-            background-color: var(--panda-theme);
+        .panda-card thead th {{
+            background-color: #990a46;
             color: #ffffff;
+            border-bottom: 2px solid #d70f64;
         }}
-        tr:nth-child(even) td {{
-            background-color: #1e293b;
+        tbody td {{
+            padding: 9px 12px;
+            border-bottom: 1px solid var(--border-color);
+            color: #e2e8f0;
         }}
-        tr:nth-child(odd) td {{
-            background-color: #0f172a;
+        tbody tr:nth-child(even) {{
+            background-color: rgba(255, 255, 255, 0.02);
         }}
-        tr:hover td {{
-            background-color: #334155 !important;
+        tbody tr:hover {{
+            background-color: rgba(255, 255, 255, 0.06);
         }}
-        tr.total-row td {{
+        .total-row td {{
             font-weight: 800;
-            font-size: 14px;
-            border-top: 2px solid #64748b;
+            border-top: 2px solid #475569;
         }}
-        .grab-card tr.total-row td {{
-            background-color: #043e37 !important;
+        .grab-card .total-row td {{
+            background-color: #003832 !important;
             color: #ffffff !important;
         }}
-        .panda-card tr.total-row td {{
+        .panda-card .total-row td {{
             background-color: #65092f !important;
             color: #ffffff !important;
         }}
@@ -878,111 +1186,73 @@ def generate_interactive_html_report_bytes(grab_raw_df, panda_raw_df, g_date, p_
         <div class="header-left">
             {header_logo_html}
             <div class="header-title">
-                <h1>AirKitchen Executive Summary Report</h1>
-                <p>Interactive Consolidated Grab & FoodPanda Branch Sales Summary</p>
+                <div style="display: flex; align-items: center; gap: 10px; flex-wrap: wrap;">
+                    <h1>{header_title}</h1>
+                    {badge_html}
+                </div>
+                <p>{header_subtitle}</p>
             </div>
         </div>
         <div class="controls-box">
             <div class="filter-group">
-                <label for="branchSelect">🏬 Select Branch:</label>
+                <label for="branchSelect">Branch:</label>
                 <select id="branchSelect" class="filter-select" onchange="renderReport()">
-                    <option value="ALL">ALL Branches</option>
+                    <option value="ALL"{all_selected}>ALL Branches</option>
                     {branch_options_html}
                 </select>
             </div>
-            <div class="filter-group">
-                <label for="viewSelect">👁️ Select Table View:</label>
-                <select id="viewSelect" class="filter-select" onchange="renderReport()">
-                    <option value="BOTH">Both Tables (Default)</option>
-                    <option value="GRAB">Grab Only</option>
-                    <option value="PANDA">FoodPanda Only</option>
-                </select>
-            </div>
+            {month_filter_html}
+            {view_filter_html}
         </div>
     </div>
 
-    <!-- SUMMARY METRICS SECTION BEFORE TABLES -->
-    <div class="summary-metrics-container">
-        <div class="primary-metrics" id="primaryMetricsContainer">
+    <!-- GRAND CONSOLIDATED SUMMARY BANNER (Shown when multiple months are in view) -->
+    <div class="grand-banner" id="grandConsolidatedBanner" style="display: none;">
+        <div class="grand-banner-header">
+            <div class="grand-banner-title">
+                Multi-Month Consolidated Grand Performance
+            </div>
+            <span class="grand-banner-badge" id="overallMonthsCount">All Months</span>
+        </div>
+        <div class="primary-metrics" id="grandPrimaryMetrics" style="grid-template-columns: {('1fr 1fr' if report_mode in ['GRAB', 'PANDA'] else 'repeat(4, 1fr)')}; margin-bottom: 0;">
             <div class="metric-box">
-                <label id="lblGrandSales">💰 Total Net Sales</label>
-                <div class="val" id="metricGrandSales">₱0</div>
+                <label id="lblOverallGrandSales">{('Grab Grand Total Sales' if report_mode == 'GRAB' else ('FoodPanda Grand Total Sales' if report_mode == 'PANDA' else 'Grand Total Net Sales'))}</label>
+                <div class="val" id="overallGrandSales">₱0</div>
             </div>
             <div class="metric-box">
-                <label id="lblGrandTrans">🛍️ Total Orders / Transactions</label>
-                <div class="val" id="metricGrandTrans">0</div>
+                <label id="lblOverallGrandTrans">{('Grab Grand Total Trans' if report_mode == 'GRAB' else ('FoodPanda Grand Total Orders' if report_mode == 'PANDA' else 'Grand Total Orders / Transactions'))}</label>
+                <div class="val" id="overallGrandTrans">0</div>
             </div>
-            <div class="metric-box grab-metric-box" id="metricGrabBox">
-                <label>{grab_mini_logo_html} Total Grab Sales</label>
-                <div class="val grab-val" id="metricGrabSales">₱0</div>
+            {f'''
+            <div class="metric-box grab-metric-box" id="boxOverallGrab">
+                <label>{grab_mini_logo_html} Grab Grand Sales</label>
+                <div class="val grab-val" id="overallGrabSales">₱0</div>
             </div>
-            <div class="metric-box panda-metric-box" id="metricPandaBox">
-                <label>{panda_mini_logo_html} Total Panda Sales</label>
-                <div class="val panda-val" id="metricPandaSales">₱0</div>
+            <div class="metric-box panda-metric-box" id="boxOverallPanda">
+                <label>{panda_mini_logo_html} Panda Grand Sales</label>
+                <div class="val panda-val" id="overallPandaSales">₱0</div>
             </div>
-        </div>
-
-        <div class="weekly-metrics-section-title">
-            <span>🗓️</span> Weekly Net Sales Breakdown
-        </div>
-        <div class="weekly-metrics-grid" id="weeklyMetricsContainer">
-            <!-- Weekly Cards rendered dynamically by JS -->
+            ''' if report_mode == 'COMBINED' else ''}
         </div>
     </div>
 
-    <div class="tables-grid" id="tablesGrid">
-        <!-- GRAB SUMMARY CARD -->
-        <div class="card grab-card" id="grabCard">
-            <div class="card-header">
-                <h2>
-                    {grab_logo_html}
-                    GRAB SUMMARY
-                </h2>
-            </div>
-            <div class="table-responsive">
-                <table id="grabTable">
-                    <thead>
-                        <tr>
-                            {g_headers_html}
-                        </tr>
-                    </thead>
-                    <tbody id="grabTbody"></tbody>
-                </table>
-            </div>
-        </div>
-
-        <!-- FOODPANDA SUMMARY CARD -->
-        <div class="card panda-card" id="pandaCard">
-            <div class="card-header">
-                <h2>
-                    {panda_logo_html}
-                    FOODPANDA SUMMARY
-                </h2>
-            </div>
-            <div class="table-responsive">
-                <table id="pandaTable">
-                    <thead>
-                        <tr>
-                            {p_headers_html}
-                        </tr>
-                    </thead>
-                    <tbody id="pandaTbody"></tbody>
-                </table>
-            </div>
-        </div>
-    </div>
+    <!-- CONTAINER FOR MONTH SECTION(S) -->
+    <div id="monthsContainer"></div>
 
     <script>
-        const grabData = {pd.Series(g_records).to_json(orient='records')};
-        const pandaData = {pd.Series(p_records).to_json(orient='records')};
-        const gCols = {g_cols};
-        const pCols = {p_cols};
+        const reportMode = "{report_mode}";
+        const monthsData = {months_data_json};
+        const allMonths = {all_months_json};
         
         const grabB64 = "{grab_b64}";
         const pandaB64 = "{panda_b64}";
 
-        const grabTagIcon = grabB64 ? '<img src="' + grabB64 + '" class="tag-icon" alt="Grab" />' : '🛵 ';
-        const pandaTagIcon = pandaB64 ? '<img src="' + pandaB64 + '" class="tag-icon" alt="Panda" />' : '🐼 ';
+        const grabTagIcon = grabB64 ? '<img src="' + grabB64 + '" class="tag-icon" alt="Grab" />' : '';
+        const pandaTagIcon = pandaB64 ? '<img src="' + pandaB64 + '" class="tag-icon" alt="Panda" />' : '';
+        const grabMiniLogoHtml = grabB64 ? '<img src="' + grabB64 + '" class="mini-icon" alt="Grab" />' : '';
+        const pandaMiniLogoHtml = pandaB64 ? '<img src="' + pandaB64 + '" class="mini-icon" alt="FoodPanda" />' : '';
+        const grabLogoHtml = grabB64 ? '<img src="' + grabB64 + '" class="card-icon" alt="Grab" />' : '';
+        const pandaLogoHtml = pandaB64 ? '<img src="' + pandaB64 + '" class="card-icon" alt="FoodPanda" />' : '';
 
         function formatNum(val) {{
             if (val === null || val === undefined || isNaN(val)) return "0";
@@ -994,7 +1264,7 @@ def generate_interactive_html_report_bytes(grab_raw_df, panda_raw_df, g_date, p_
             if (!values || values.length === 0) return '-';
             const allZero = values.every(v => v === 0);
             if (allZero) {{
-                return '<span style="color:#94a3b8; font-size:11px;">➖ ₱0</span>';
+                return '<span style="color:#94a3b8; font-size:11px;">₱0</span>';
             }}
             
             const maxVal = Math.max(...values, 1);
@@ -1035,233 +1305,285 @@ def generate_interactive_html_report_bytes(grab_raw_df, panda_raw_df, g_date, p_
         }}
 
         function renderReport() {{
-            const selectedBranch = document.getElementById('branchSelect').value;
-            const selectedView = document.getElementById('viewSelect').value;
+            const branchSelect = document.getElementById('branchSelect');
+            const selectedBranch = branchSelect ? branchSelect.value : "ALL";
+            const monthSelect = document.getElementById('monthSelect');
+            const selectedMonth = monthSelect ? monthSelect.value : "ALL";
+            const viewSelect = document.getElementById('viewSelect');
+            const selectedView = viewSelect ? viewSelect.value : (reportMode === 'GRAB' ? 'GRAB' : (reportMode === 'PANDA' ? 'PANDA' : 'BOTH'));
+
+            const targetMonths = (selectedMonth === 'ALL') ? allMonths : [selectedMonth];
             
-            // 1. Filter Grab & Panda Data based on Branch
-            let fGrab = grabData;
-            if (selectedBranch !== "ALL") {{
-                fGrab = grabData.filter(item => item['Branch'] === selectedBranch);
-            }}
+            let grandTotalSales = 0;
+            let grandTotalTrans = 0;
+            let grandGrabSales = 0;
+            let grandPandaSales = 0;
 
-            let fPanda = pandaData;
-            if (selectedBranch !== "ALL") {{
-                fPanda = pandaData.filter(item => item['Branch'] === selectedBranch);
-            }}
+            const monthsContainer = document.getElementById('monthsContainer');
+            if (!monthsContainer) return;
+            
+            let sectionsHtml = '';
 
-            // 2. Determine target data sets based on selectedView (BOTH, GRAB, PANDA)
-            let activeGrab = (selectedView === 'PANDA') ? [] : fGrab;
-            let activePanda = (selectedView === 'GRAB') ? [] : fPanda;
-
-            // Compute Platform Sales & Transactions based on currently active tables
-            let totalGrabSales = activeGrab.reduce((sum, r) => sum + (Number(r['Total Net Sales']) || 0), 0);
-            let totalPandaSales = activePanda.reduce((sum, r) => sum + (Number(r['Total Net Sales']) || 0), 0);
-            let grandSales = totalGrabSales + totalPandaSales;
-
-            let totalGrabTrans = activeGrab.reduce((sum, r) => sum + (Number(r['Total Transactions']) || 0), 0);
-            let totalPandaTrans = activePanda.reduce((sum, r) => sum + (Number(r['Total Transactions']) || 0), 0);
-            let grandTrans = totalGrabTrans + totalPandaTrans;
-
-            document.getElementById('metricGrandSales').textContent = '₱' + Math.round(grandSales).toLocaleString();
-            document.getElementById('metricGrandTrans').textContent = Math.round(grandTrans).toLocaleString();
-            document.getElementById('metricGrabSales').textContent = '₱' + Math.round(totalGrabSales).toLocaleString();
-            document.getElementById('metricPandaSales').textContent = '₱' + Math.round(totalPandaSales).toLocaleString();
-
-            // Label customization based on selected view
-            const lblSales = document.getElementById('lblGrandSales');
-            const lblTrans = document.getElementById('lblGrandTrans');
-            const metricGrabBox = document.getElementById('metricGrabBox');
-            const metricPandaBox = document.getElementById('metricPandaBox');
-            const primaryMetrics = document.getElementById('primaryMetricsContainer');
-
-            if (selectedView === 'GRAB') {{
-                lblSales.innerHTML = grabTagIcon + " Grab Total Net Sales";
-                lblTrans.innerHTML = grabTagIcon + " Grab Total Transactions";
-                metricGrabBox.style.display = "none";
-                metricPandaBox.style.display = "none";
-                primaryMetrics.style.gridTemplateColumns = "1fr 1fr";
-            }} else if (selectedView === 'PANDA') {{
-                lblSales.innerHTML = pandaTagIcon + " FoodPanda Total Net Sales";
-                lblTrans.innerHTML = pandaTagIcon + " FoodPanda Total Orders";
-                metricGrabBox.style.display = "none";
-                metricPandaBox.style.display = "none";
-                primaryMetrics.style.gridTemplateColumns = "1fr 1fr";
-            }} else {{
-                lblSales.innerHTML = "💰 Total Net Sales (Combined)";
-                lblTrans.innerHTML = "🛍️ Total Orders / Transactions";
-                metricGrabBox.style.display = "block";
-                metricPandaBox.style.display = "block";
-                primaryMetrics.style.gridTemplateColumns = "repeat(4, 1fr)";
-            }}
-
-            // 3. Compute Weekly Breakdown Metrics dynamically per week & per platform based on active view
-            const allCols = Array.from(new Set([...gCols, ...pCols])).filter(c => c !== 'Branch' && c !== 'Merchant' && c !== 'Outlet Name' && c !== 'Total Net Sales' && c !== 'Total Transactions');
-            const weeklyContainer = document.getElementById('weeklyMetricsContainer');
-            weeklyContainer.innerHTML = '';
-
-            allCols.forEach(wCol => {{
-                let wSalesG = activeGrab.reduce((sum, r) => sum + (Number(r[wCol]) || 0), 0);
-                let wSalesP = activePanda.reduce((sum, r) => sum + (Number(r[wCol]) || 0), 0);
-                let wTotal = wSalesG + wSalesP;
-
-                let card = document.createElement('div');
-                card.className = 'weekly-metric-card';
+            targetMonths.forEach((mKey, mIdx) => {{
+                const mData = monthsData[mKey] || {{ g_cols: [], g_records: [], p_cols: [], p_records: [] }};
                 
-                let subHtml = '';
-                if (selectedView === 'BOTH') {{
-                    subHtml = `
-                        <div class="wm-sub">
-                            <span class="wm-grab-tag">${{grabTagIcon}} ₱${{Math.round(wSalesG).toLocaleString()}}</span>
-                            <span class="wm-panda-tag">${{pandaTagIcon}} ₱${{Math.round(wSalesP).toLocaleString()}}</span>
-                        </div>
-                    `;
-                }} else if (selectedView === 'GRAB') {{
-                    subHtml = `<div class="wm-sub"><span class="wm-grab-tag">${{grabTagIcon}} Grab Only</span></div>`;
-                }} else if (selectedView === 'PANDA') {{
-                    subHtml = `<div class="wm-sub"><span class="wm-panda-tag">${{pandaTagIcon}} Panda Only</span></div>`;
+                // Filter Grab by branch
+                let fGrab = (reportMode === 'PANDA' || selectedView === 'PANDA') ? [] : (mData.g_records || []);
+                if (selectedBranch !== "ALL" && fGrab.length > 0) {{
+                    fGrab = fGrab.filter(r => r['Branch'] === selectedBranch);
                 }}
 
-                card.innerHTML = `
-                    <div class="wm-title">${{wCol}} Net Sales</div>
-                    <div class="wm-value">₱${{Math.round(wTotal).toLocaleString()}}</div>
-                    ${{subHtml}}
+                // Filter Panda by branch
+                let fPanda = (reportMode === 'GRAB' || selectedView === 'GRAB') ? [] : (mData.p_records || []);
+                if (selectedBranch !== "ALL" && fPanda.length > 0) {{
+                    fPanda = fPanda.filter(r => r['Branch'] === selectedBranch);
+                }}
+
+                let mGrabSales = fGrab.reduce((sum, r) => sum + (Number(r['Total Net Sales']) || 0), 0);
+                let mPandaSales = fPanda.reduce((sum, r) => sum + (Number(r['Total Net Sales']) || 0), 0);
+                let mTotalSales = mGrabSales + mPandaSales;
+
+                let mGrabTrans = fGrab.reduce((sum, r) => sum + (Number(r['Total Transactions']) || 0), 0);
+                let mPandaTrans = fPanda.reduce((sum, r) => sum + (Number(r['Total Transactions']) || 0), 0);
+                let mTotalTrans = mGrabTrans + mPandaTrans;
+
+                grandTotalSales += mTotalSales;
+                grandTotalTrans += mTotalTrans;
+                grandGrabSales += mGrabSales;
+                grandPandaSales += mPandaSales;
+
+                const gWeekCols = (mData.g_cols || []).filter(c => c !== 'Branch' && c !== 'Merchant' && c !== 'Total Net Sales' && c !== 'Total Transactions');
+                const pWeekCols = (mData.p_cols || []).filter(c => c !== 'Branch' && c !== 'Outlet Name' && c !== 'Total Net Sales' && c !== 'Total Transactions');
+                const allWeekCols = Array.from(new Set([...gWeekCols, ...pWeekCols]));
+
+                let weeklyCardsHtml = '';
+                allWeekCols.forEach(wCol => {{
+                    let wG = fGrab.reduce((sum, r) => sum + (Number(r[wCol]) || 0), 0);
+                    let wP = fPanda.reduce((sum, r) => sum + (Number(r[wCol]) || 0), 0);
+                    let wTot = wG + wP;
+
+                    let subTag = '';
+                    if (reportMode === 'COMBINED' && selectedView === 'BOTH') {{
+                        subTag = `
+                            <div class="wm-sub">
+                                <span class="wm-grab-tag">${{grabTagIcon}} ₱${{formatNum(wG)}}</span>
+                                <span class="wm-panda-tag">${{pandaTagIcon}} ₱${{formatNum(wP)}}</span>
+                            </div>
+                        `;
+                    }} else if (reportMode === 'GRAB' || selectedView === 'GRAB') {{
+                        subTag = `<div class="wm-sub"><span class="wm-grab-tag">${{grabTagIcon}} Grab Net Sales</span></div>`;
+                    }} else if (reportMode === 'PANDA' || selectedView === 'PANDA') {{
+                        subTag = `<div class="wm-sub"><span class="wm-panda-tag">${{pandaTagIcon}} FoodPanda Net Sales</span></div>`;
+                    }}
+
+                    weeklyCardsHtml += `
+                        <div class="weekly-metric-card">
+                            <div class="wm-title">${{wCol}} Net Sales</div>
+                            <div class="wm-value">₱${{formatNum(wTot)}}</div>
+                            ${{subTag}}
+                        </div>
+                    `;
+                }});
+
+                // Build Grab Table
+                let grabCardHtml = '';
+                if (reportMode !== 'PANDA' && selectedView !== 'PANDA' && mData.g_cols && mData.g_cols.length > 0) {{
+                    let gHeaders = mData.g_cols.map(c => `<th>${{c}}</th>`).join('') + '<th>Trend Line</th>';
+                    let gTotals = {{}};
+                    mData.g_cols.forEach(c => gTotals[c] = 0);
+
+                    let gRowsHtml = '';
+                    fGrab.forEach(row => {{
+                        let tds = mData.g_cols.map((col, idx) => {{
+                            let val = row[col];
+                            if (idx >= 2) {{
+                                gTotals[col] += (Number(val) || 0);
+                                return `<td>${{formatNum(val)}}</td>`;
+                            }}
+                            return `<td>${{val || ''}}</td>`;
+                        }}).join('');
+
+                        let rowWeekVals = gWeekCols.map(c => Number(row[c]) || 0);
+                        tds += `<td>${{generateSparklineSVG(rowWeekVals)}}</td>`;
+                        gRowsHtml += `<tr>${{tds}}</tr>`;
+                    }});
+
+                    if (fGrab.length > 0) {{
+                        let totTds = mData.g_cols.map((col, idx) => {{
+                            if (idx === 0) return '<td>Overall Total</td>';
+                            if (idx === 1) return '<td>All Stores</td>';
+                            return `<td>${{formatNum(gTotals[col])}}</td>`;
+                        }}).join('');
+                        let totWeekVals = gWeekCols.map(c => gTotals[c] || 0);
+                        totTds += `<td>${{generateSparklineSVG(totWeekVals)}}</td>`;
+                        gRowsHtml += `<tr class="total-row">${{totTds}}</tr>`;
+                    }} else {{
+                        gRowsHtml = `<tr><td colspan="${{mData.g_cols.length + 1}}" style="text-align:center; color:#94a3b8; padding:20px;">No Grab records found for ${{selectedBranch}}</td></tr>`;
+                    }}
+
+                    grabCardHtml = `
+                        <div class="card grab-card">
+                            <div class="card-header">
+                                <h2>${{grabLogoHtml}} GRAB SUMMARY ${{mKey !== 'Summary' ? '• ' + mKey : ''}}</h2>
+                            </div>
+                            <div class="table-responsive">
+                                <table>
+                                    <thead><tr>${{gHeaders}}</tr></thead>
+                                    <tbody>${{gRowsHtml}}</tbody>
+                                </table>
+                            </div>
+                        </div>
+                    `;
+                }}
+
+                // Build FoodPanda Table
+                let pandaCardHtml = '';
+                if (reportMode !== 'GRAB' && selectedView !== 'GRAB' && mData.p_cols && mData.p_cols.length > 0) {{
+                    let pHeaders = mData.p_cols.map(c => `<th>${{c}}</th>`).join('') + '<th>Trend Line</th>';
+                    let pTotals = {{}};
+                    mData.p_cols.forEach(c => pTotals[c] = 0);
+
+                    let pRowsHtml = '';
+                    fPanda.forEach(row => {{
+                        let tds = mData.p_cols.map((col, idx) => {{
+                            let val = row[col];
+                            if (idx >= 2) {{
+                                pTotals[col] += (Number(val) || 0);
+                                return `<td>${{formatNum(val)}}</td>`;
+                            }}
+                            return `<td>${{val || ''}}</td>`;
+                        }}).join('');
+
+                        let rowWeekVals = pWeekCols.map(c => Number(row[c]) || 0);
+                        tds += `<td>${{generateSparklineSVG(rowWeekVals)}}</td>`;
+                        pRowsHtml += `<tr>${{tds}}</tr>`;
+                    }});
+
+                    if (fPanda.length > 0) {{
+                        let totTds = mData.p_cols.map((col, idx) => {{
+                            if (idx === 0) return '<td>Overall Total</td>';
+                            if (idx === 1) return '<td>All Stores</td>';
+                            return `<td>${{formatNum(pTotals[col])}}</td>`;
+                        }}).join('');
+                        let totWeekVals = pWeekCols.map(c => pTotals[c] || 0);
+                        totTds += `<td>${{generateSparklineSVG(totWeekVals)}}</td>`;
+                        pRowsHtml += `<tr class="total-row">${{totTds}}</tr>`;
+                    }} else {{
+                        pRowsHtml = `<tr><td colspan="${{mData.p_cols.length + 1}}" style="text-align:center; color:#94a3b8; padding:20px;">No FoodPanda records found for ${{selectedBranch}}</td></tr>`;
+                    }}
+
+                    pandaCardHtml = `
+                        <div class="card panda-card">
+                            <div class="card-header">
+                                <h2>${{pandaLogoHtml}} FOODPANDA SUMMARY ${{mKey !== 'Summary' ? '• ' + mKey : ''}}</h2>
+                            </div>
+                            <div class="table-responsive">
+                                <table>
+                                    <thead><tr>${{pHeaders}}</tr></thead>
+                                    <tbody>${{pRowsHtml}}</tbody>
+                                </table>
+                            </div>
+                        </div>
+                    `;
+                }}
+
+                let isSingleTable = (reportMode === 'GRAB' || reportMode === 'PANDA' || selectedView === 'GRAB' || selectedView === 'PANDA');
+                let tableGridCols = isSingleTable ? '1fr' : '1fr 1fr';
+                let primaryMetricCols = isSingleTable ? '1fr 1fr' : 'repeat(4, 1fr)';
+
+                let grandSalesLabel = (reportMode === 'GRAB' || selectedView === 'GRAB') ? `${{grabTagIcon}} Grab Total Net Sales` : ((reportMode === 'PANDA' || selectedView === 'PANDA') ? `${{pandaTagIcon}} FoodPanda Total Net Sales` : `${{mKey}} Total Net Sales`);
+                let grandTransLabel = (reportMode === 'GRAB' || selectedView === 'GRAB') ? `${{grabTagIcon}} Grab Total Transactions` : ((reportMode === 'PANDA' || selectedView === 'PANDA') ? `${{pandaTagIcon}} FoodPanda Total Orders` : `Total Orders / Transactions`);
+
+                let combinedSubBoxes = (reportMode === 'COMBINED' && selectedView === 'BOTH') ? `
+                    <div class="metric-box grab-metric-box">
+                        <label>${{grabMiniLogoHtml}} Total Grab Sales</label>
+                        <div class="val grab-val">₱${{formatNum(mGrabSales)}}</div>
+                    </div>
+                    <div class="metric-box panda-metric-box">
+                        <label>${{pandaMiniLogoHtml}} Total Panda Sales</label>
+                        <div class="val panda-val">₱${{formatNum(mPandaSales)}}</div>
+                    </div>
+                ` : '';
+
+                let monthTitle = (targetMonths.length > 1) ? `Table ${{mIdx + 1}}: ${{mKey}} Sales Summary` : `${{mKey}} Executive Sales Summary`;
+
+                sectionsHtml += `
+                    <div class="month-section" id="section-${{mIdx}}">
+                        <div class="month-section-header">
+                            <div class="month-title">
+                                <h2>${{monthTitle}}</h2>
+                            </div>
+                            <span class="month-badge">${{mKey}}</span>
+                        </div>
+
+                        <div class="summary-metrics-container">
+                            <div class="primary-metrics" style="grid-template-columns: ${{primaryMetricCols}};">
+                                <div class="metric-box">
+                                    <label>${{grandSalesLabel}}</label>
+                                    <div class="val">₱${{formatNum(mTotalSales)}}</div>
+                                </div>
+                                <div class="metric-box">
+                                    <label>${{grandTransLabel}}</label>
+                                    <div class="val">${{formatNum(mTotalTrans)}}</div>
+                                </div>
+                                ${{combinedSubBoxes}}
+                            </div>
+
+                            ${{allWeekCols.length > 0 ? `
+                            <div class="weekly-metrics-section-title">
+                                ${{mKey}} Weekly Net Sales Breakdown
+                            </div>
+                            <div class="weekly-metrics-grid">
+                                ${{weeklyCardsHtml}}
+                            </div>
+                            ` : ''}}
+                        </div>
+
+                        <div class="tables-grid" style="grid-template-columns: ${{tableGridCols}};">
+                            ${{grabCardHtml}}
+                            ${{pandaCardHtml}}
+                        </div>
+                    </div>
                 `;
-                weeklyContainer.appendChild(card);
             }});
 
-            // 4. Table View Selection Filter (Both, Grab Only, FoodPanda Only)
-            const grabCard = document.getElementById('grabCard');
-            const pandaCard = document.getElementById('pandaCard');
-            const tablesGrid = document.getElementById('tablesGrid');
+            monthsContainer.innerHTML = sectionsHtml;
 
-            if (selectedView === 'GRAB') {{
-                grabCard.style.display = 'block';
-                pandaCard.style.display = 'none';
-                tablesGrid.style.gridTemplateColumns = '1fr';
-            }} else if (selectedView === 'PANDA') {{
-                grabCard.style.display = 'none';
-                pandaCard.style.display = 'block';
-                tablesGrid.style.gridTemplateColumns = '1fr';
+            // Layout rules: If single platform (Grab or Panda) and exactly 2 months -> Side by Side
+            // If 3+ months or Combined mode -> Stacked view
+            if ((reportMode === 'GRAB' || reportMode === 'PANDA') && targetMonths.length === 2) {{
+                monthsContainer.style.display = 'grid';
+                monthsContainer.style.gridTemplateColumns = '1fr 1fr';
+                monthsContainer.style.gap = '20px';
+                monthsContainer.style.alignItems = 'start';
             }} else {{
-                grabCard.style.display = 'block';
-                pandaCard.style.display = 'block';
-                tablesGrid.style.gridTemplateColumns = '1fr 1fr';
+                monthsContainer.style.display = 'flex';
+                monthsContainer.style.flexDirection = 'column';
+                monthsContainer.style.gap = '28px';
             }}
 
-            // Identify week columns for Grab and Panda sparklines
-            const gWeekCols = gCols.filter(c => c !== 'Branch' && c !== 'Merchant' && c !== 'Total Net Sales' && c !== 'Total Transactions');
-            const pWeekCols = pCols.filter(c => c !== 'Branch' && c !== 'Outlet Name' && c !== 'Total Net Sales' && c !== 'Total Transactions');
+            const grandBanner = document.getElementById('grandConsolidatedBanner');
+            if (grandBanner) {{
+                if (targetMonths.length > 1) {{
+                    grandBanner.style.display = 'block';
+                    const gSalesEl = document.getElementById('overallGrandSales');
+                    const gTransEl = document.getElementById('overallGrandTrans');
+                    const gGrabEl = document.getElementById('overallGrabSales');
+                    const gPandaEl = document.getElementById('overallPandaSales');
+                    const gMonthsEl = document.getElementById('overallMonthsCount');
 
-            // 5. Render Grab Table Rows with Trend Line Column after Total Transactions
-            const grabTbody = document.getElementById('grabTbody');
-            grabTbody.innerHTML = '';
-            
-            let gTotals = {{}};
-            gCols.forEach(c => gTotals[c] = 0);
-
-            fGrab.forEach(row => {{
-                let tr = document.createElement('tr');
-                gCols.forEach((col, idx) => {{
-                    let td = document.createElement('td');
-                    let val = row[col];
-                    if (idx >= 2) {{
-                        td.textContent = formatNum(val);
-                        gTotals[col] += (Number(val) || 0);
-                    }} else {{
-                        td.textContent = val || '';
-                    }}
-                    tr.appendChild(td);
-                }});
-                
-                // Append Trend Line cell after Total Transactions column
-                let rowWeekVals = gWeekCols.map(c => Number(row[c]) || 0);
-                let tdTrend = document.createElement('td');
-                tdTrend.innerHTML = generateSparklineSVG(rowWeekVals);
-                tr.appendChild(tdTrend);
-
-                grabTbody.appendChild(tr);
-            }});
-
-            if (fGrab.length > 0) {{
-                let totTr = document.createElement('tr');
-                totTr.className = 'total-row';
-                gCols.forEach((col, idx) => {{
-                    let td = document.createElement('td');
-                    if (idx === 0) {{
-                        td.textContent = 'Overall Total';
-                    }} else if (idx === 1) {{
-                        td.textContent = 'All Stores';
-                    }} else {{
-                        td.textContent = formatNum(gTotals[col]);
-                    }}
-                    totTr.appendChild(td);
-                }});
-
-                // Append Trend Line cell for Grab Overall Total row
-                let totWeekVals = gWeekCols.map(c => gTotals[c] || 0);
-                let totTdTrend = document.createElement('td');
-                totTdTrend.innerHTML = generateSparklineSVG(totWeekVals);
-                totTr.appendChild(totTdTrend);
-
-                grabTbody.appendChild(totTr);
-            }}
-
-            // 6. Render Panda Table Rows with Trend Line Column after Total Transactions
-            const pandaTbody = document.getElementById('pandaTbody');
-            pandaTbody.innerHTML = '';
-
-            let pTotals = {{}};
-            pCols.forEach(c => pTotals[c] = 0);
-
-            fPanda.forEach(row => {{
-                let tr = document.createElement('tr');
-                pCols.forEach((col, idx) => {{
-                    let td = document.createElement('td');
-                    let val = row[col];
-                    if (idx >= 2) {{
-                        td.textContent = formatNum(val);
-                        pTotals[col] += (Number(val) || 0);
-                    }} else {{
-                        td.textContent = val || '';
-                    }}
-                    tr.appendChild(td);
-                }});
-
-                // Append Trend Line cell after Total Transactions column
-                let rowWeekVals = pWeekCols.map(c => Number(row[c]) || 0);
-                let tdTrend = document.createElement('td');
-                tdTrend.innerHTML = generateSparklineSVG(rowWeekVals);
-                tr.appendChild(tdTrend);
-
-                pandaTbody.appendChild(tr);
-            }});
-
-            if (fPanda.length > 0) {{
-                let totTr = document.createElement('tr');
-                totTr.className = 'total-row';
-                pCols.forEach((col, idx) => {{
-                    let td = document.createElement('td');
-                    if (idx === 0) {{
-                        td.textContent = 'Overall Total';
-                    }} else if (idx === 1) {{
-                        td.textContent = 'All Stores';
-                    }} else {{
-                        td.textContent = formatNum(pTotals[col]);
-                    }}
-                    totTr.appendChild(td);
-                }});
-
-                // Append Trend Line cell for FoodPanda Overall Total row
-                let totWeekVals = pWeekCols.map(c => pTotals[c] || 0);
-                let totTdTrend = document.createElement('td');
-                totTdTrend.innerHTML = generateSparklineSVG(totWeekVals);
-                totTr.appendChild(totTdTrend);
-
-                pandaTbody.appendChild(totTr);
+                    if (gSalesEl) gSalesEl.textContent = '₱' + formatNum(grandTotalSales);
+                    if (gTransEl) gTransEl.textContent = formatNum(grandTotalTrans);
+                    if (gGrabEl) gGrabEl.textContent = '₱' + formatNum(grandGrabSales);
+                    if (gPandaEl) gPandaEl.textContent = '₱' + formatNum(grandPandaSales);
+                    if (gMonthsEl) gMonthsEl.textContent = `${{targetMonths.length}} Months (${{targetMonths.join(' & ')}})`;
+                }} else {{
+                    grandBanner.style.display = 'none';
+                }}
             }}
         }}
 
-        // Initial Render
+        // Initial render
         renderReport();
     </script>
 </body>
@@ -1269,8 +1591,8 @@ def generate_interactive_html_report_bytes(grab_raw_df, panda_raw_df, g_date, p_
     return html_content.encode('utf-8')
 
 def create_report_page():
-    st.title("📊 Create Report")
-    st.markdown("Upload your CSV file from Grab or Panda to generate reports")
+    st.title("Create Report")
+    st.markdown("Upload your CSV file(s) from Grab or FoodPanda to generate executive branch & monthly sales summaries.")
     
     st.divider()
     
@@ -1303,7 +1625,7 @@ def create_report_page():
             )
             
             if uploaded_files:
-                st.success(f"✅ {len(uploaded_files)} file(s) uploaded successfully")
+                st.success(f"{len(uploaded_files)} file(s) uploaded successfully")
                 
                 col_a, col_b, col_c = st.columns(3)
                 total_size = sum(f.size for f in uploaded_files) / 1024
@@ -1317,107 +1639,214 @@ def create_report_page():
                 df, date_col, merchant_col, net_sales_col = process_grab_data(uploaded_files, grab_branch_map)
                 
                 if df is not None:
-                    # Retrieve currently selected branch from session state
-                    selected_branch = st.session_state.get("grab_branch_filter", "ALL")
+                    # Detect all available months in Grab CSV(s)
+                    avail_months = get_available_months(df, date_col)
+                    if avail_months:
+                        months_badge_str = ", ".join([f"**{m}**" for m in avail_months])
+                        st.info(f"**Detected Months in CSV:** {months_badge_str}")
+
+                    # SECTION: FILTERS (Branch & Month)
+                    filter_col1, filter_col2 = st.columns(2)
                     
+                    branch_options = ["ALL", "Angeles City", "Caloocan City", "Quezon City", "San Fernando City"]
+                    other_branches = [b for b in df['Branch'].unique() if b not in branch_options]
+                    if other_branches:
+                        branch_options.extend(sorted(other_branches))
+                        
+                    with filter_col1:
+                        st.markdown("##### Filter by Branch")
+                        selected_branch = st.selectbox(
+                            "Select Branch",
+                            options=branch_options,
+                            key="grab_branch_filter"
+                        )
+
+                    # Month filter options
+                    if len(avail_months) > 1:
+                        month_filter_options = ["All Months (Separate Tables per Month)"] + avail_months
+                    elif len(avail_months) == 1:
+                        month_filter_options = avail_months
+                    else:
+                        month_filter_options = ["ALL"]
+
+                    with filter_col2:
+                        st.markdown("##### Filter by Month / View Mode")
+                        selected_month_filter = st.selectbox(
+                            "Select Month View",
+                            options=month_filter_options,
+                            key="grab_month_filter"
+                        )
+
+                    # Branch-filtered dataframe
                     if selected_branch != "ALL":
                         filtered_df = df[df['Branch'] == selected_branch]
                     else:
                         filtered_df = df.copy()
 
                     # SECTION 1: Raw Data Preview
-                    st.subheader("📋 Raw Data Preview")
+                    st.divider()
+                    st.subheader("Raw Data Preview")
                     st.dataframe(df, use_container_width=True, hide_index=True)
                     
                     st.divider()
 
-                    # SECTION 2: Summary Statistics
-                    st.subheader(f"📊 Summary ({selected_branch})")
-                    
-                    total_sales = filtered_df[net_sales_col].sum()
-                    total_transactions = len(filtered_df)
-                    avg_transaction = total_sales / total_transactions if total_transactions > 0 else 0
-                    
-                    stat_col1, stat_col2, stat_col3 = st.columns(3)
-                    with stat_col1:
-                        st.metric("Total Net Sales", f"₱{total_sales:,.2f}")
-                    with stat_col2:
-                        st.metric("Total Transactions", f"{total_transactions:,}")
-                    with stat_col3:
-                        st.metric("Average per Transaction", f"₱{avg_transaction:,.2f}")
-                    
-                    # Weekly Net Sales metrics for every available week
-                    month_names = {1: 'January', 2: 'February', 3: 'March', 4: 'April', 
-                                  5: 'May', 6: 'June', 7: 'July', 8: 'August',
-                                  9: 'September', 10: 'October', 11: 'November', 12: 'December'}
-                    valid_months = filtered_df[date_col].dt.month.dropna()
-                    m_name = month_names[int(valid_months.mode()[0])] if not valid_months.empty else "Month"
-                    
-                    week_order = ['Week 1', 'Week 2', 'Week 3', 'Week 4']
-                    avail_weeks = [w for w in week_order if w in filtered_df['Week'].dropna().unique()]
-                    
-                    if avail_weeks:
-                        st.markdown("##### 🗓️ Weekly Net Sales Breakdown")
-                        w_cols = st.columns(len(avail_weeks))
-                        for idx, w in enumerate(avail_weeks):
-                            w_sales = filtered_df[filtered_df['Week'] == w][net_sales_col].sum()
-                            with w_cols[idx]:
-                                st.metric(f"{m_name} {w} Net Sales", f"₱{w_sales:,.2f}")
-
-                    st.divider()
-                    
-                    # BRANCH FILTER DROPDOWN ABOVE PIVOT TABLE
-                    branch_options = ["ALL", "Angeles City", "Caloocan City", "Quezon City", "San Fernando City"]
-                    other_branches = [b for b in df['Branch'].unique() if b not in branch_options]
-                    if other_branches:
-                        branch_options.extend(sorted(other_branches))
-                        
-                    st.markdown("##### 🏬 Filter by Branch")
-                    st.selectbox(
-                        "Select Branch",
-                        options=branch_options,
-                        key="grab_branch_filter"
-                    )
-
-                    # SECTION 3: Summary Table with Overall Total Row
-                    st.subheader(f"📈 Summary by Merchant & Week ({selected_branch})")
-                    
-                    # Display available weeks indicator badge
-                    avail_w = [w for w in ['Week 1', 'Week 2', 'Week 3', 'Week 4'] if w in df['Week'].dropna().unique()]
-                    if avail_w:
-                        avail_w_str = ", ".join([f"**{m_name} {w}**" for w in avail_w])
-                        st.info(f"🗓️ **Available Weeks in CSV:** {avail_w_str}")
-                    
-                    grab_summary_tbl = build_grab_summary_table(df, date_col, merchant_col, net_sales_col, selected_branch)
-                    
-                    if grab_summary_tbl is None or grab_summary_tbl.empty:
-                        st.info(f"ℹ️ No transaction records found for branch: **{selected_branch}**")
-                    else:
-                        formatted_grab_summary = grab_summary_tbl.copy()
-                        for c in formatted_grab_summary.columns:
-                            if c not in ['Branch', 'Merchant']:
-                                formatted_grab_summary[c] = formatted_grab_summary[c].apply(lambda x: f"{int(round(x)):,}")
-                        
-                        st.dataframe(formatted_grab_summary, use_container_width=True, hide_index=True)
-                        
-                        # Individual download button for Grab
-                        csv_grab = formatted_grab_summary.to_csv(index=False).encode('utf-8')
-                        st.download_button(
-                            label="📥 Download Grab Summary CSV",
-                            data=csv_grab,
-                            file_name=f"Grab_Summary_{selected_branch.replace(' ', '_')}.csv",
-                            mime="text/csv",
-                            key="btn_dl_grab_csv"
+                    # SECTION 2: MASTER MULTI-MONTH DOWNLOAD (If multiple months)
+                    if len(avail_months) > 1:
+                        st.markdown("### All-in-One Multi-Month Web Report")
+                        st.info(f"**Multi-Month Detected ({', '.join(avail_months)})**: You can download all months in **1 single HTML file**. Inside the file, you can view all months together on 1 screen or filter by individual month!")
+                        all_grab_master_html = generate_interactive_html_report_bytes(
+                            grab_raw_df=df,
+                            panda_raw_df=None,
+                            g_date=date_col,
+                            p_date='Date',
+                            g_merch=merchant_col,
+                            p_outlet='Outlet Name',
+                            g_sales=net_sales_col,
+                            p_sales='Net Sales',
+                            p_orders='Orders',
+                            report_mode="GRAB",
+                            initial_branch=selected_branch,
+                            initial_month="ALL"
                         )
-                    
+                        st.download_button(
+                            label=f"Download All Months in 1 HTML File ({' & '.join(avail_months)})",
+                            data=all_grab_master_html,
+                            file_name=f"Grab_All_Months_Executive_Report_{selected_branch.replace(' ', '_')}.html",
+                            mime="text/html",
+                            help="Interactive all-in-one HTML report containing all detected months with live in-file month switcher (view all months together or individually)!",
+                            key="btn_dl_all_grab_html_master",
+                            use_container_width=True
+                        )
+                        st.divider()
+
+                    # SECTION 2 & 3: SUMMARY METRICS & TABLES
+                    # Determine which month(s) to render
+                    if selected_month_filter == "All Months (Separate Tables per Month)":
+                        months_to_render = avail_months
+                        is_multi_table = True
+                    else:
+                        months_to_render = [selected_month_filter]
+                        is_multi_table = False
+
+                    month_names_dict = {1: 'January', 2: 'February', 3: 'March', 4: 'April', 
+                                       5: 'May', 6: 'June', 7: 'July', 8: 'August',
+                                       9: 'September', 10: 'October', 11: 'November', 12: 'December'}
+
+                    # Layout Rule: If exactly 2 months -> Side-by-Side columns. If 1 or 3+ months -> Stack view.
+                    is_side_by_side = (len(months_to_render) == 2)
+                    if is_side_by_side:
+                        col_m1, col_m2 = st.columns(2)
+                        col_containers = [col_m1, col_m2]
+                    else:
+                        col_containers = [None] * len(months_to_render)
+
+                    for m_idx, target_m in enumerate(months_to_render):
+                        col_target = col_containers[m_idx] if is_side_by_side else None
+                        
+                        ctx = col_target if col_target is not None else st.container()
+                        with ctx:
+                            # Filter data for target month
+                            if target_m not in ["ALL", "All Months (Separate Tables per Month)"]:
+                                m_df = filtered_df[filtered_df['Month_Year'] == target_m]
+                            else:
+                                m_df = filtered_df.copy()
+
+                            table_title_prefix = f"Table {m_idx + 1}: " if is_multi_table else ""
+                            st.subheader(f"{table_title_prefix}{target_m} Summary ({selected_branch})")
+                            
+                            m_total_sales = m_df[net_sales_col].sum() if not m_df.empty else 0
+                            m_total_transactions = len(m_df)
+                            m_avg_trans = m_total_sales / m_total_transactions if m_total_transactions > 0 else 0
+                            
+                            stat_col1, stat_col2, stat_col3 = st.columns(3)
+                            with stat_col1:
+                                st.metric("Total Net Sales", f"₱{m_total_sales:,.2f}")
+                            with stat_col2:
+                                st.metric("Total Transactions", f"{m_total_transactions:,}")
+                            with stat_col3:
+                                st.metric("Avg / Trans", f"₱{m_avg_trans:,.2f}")
+
+                            # Weekly breakdown metrics for this specific month
+                            if not m_df.empty:
+                                valid_m_num = m_df[date_col].dt.month.dropna()
+                                m_disp_name = month_names_dict[int(valid_m_num.mode()[0])] if not valid_m_num.empty else target_m.split()[0]
+                                week_order = ['Week 1', 'Week 2', 'Week 3', 'Week 4']
+                                m_avail_weeks = [w for w in week_order if w in m_df['Week'].dropna().unique()]
+                                
+                                if m_avail_weeks:
+                                    st.markdown(f"###### {target_m} Weekly Breakdown")
+                                    w_cols = st.columns(len(m_avail_weeks))
+                                    for idx, w in enumerate(m_avail_weeks):
+                                        w_sales = m_df[m_df['Week'] == w][net_sales_col].sum()
+                                        with w_cols[idx]:
+                                            st.metric(f"{w}", f"₱{w_sales:,.2f}")
+
+                            # Build table for this month
+                            grab_summary_tbl = build_grab_summary_table(df, date_col, merchant_col, net_sales_col, selected_branch, selected_month=target_m)
+                            
+                            if grab_summary_tbl is None or grab_summary_tbl.empty:
+                                st.info(f"No transaction records found for {target_m} and branch: **{selected_branch}**")
+                            else:
+                                formatted_grab_summary = grab_summary_tbl.copy()
+                                for c in formatted_grab_summary.columns:
+                                    if c not in ['Branch', 'Merchant']:
+                                        formatted_grab_summary[c] = formatted_grab_summary[c].apply(lambda x: f"{int(round(x)):,}" if pd.notna(x) and str(x) != '' else "")
+                                
+                                st.dataframe(formatted_grab_summary, use_container_width=True, hide_index=True)
+                                
+                                # Individual download options for this month
+                                st.markdown(f"##### Download {target_m} Reports")
+                                col_dl_g1, col_dl_g2 = st.columns(2)
+                                
+                                csv_grab = formatted_grab_summary.to_csv(index=False).encode('utf-8')
+                                clean_m_str = target_m.replace(' ', '_')
+                                with col_dl_g1:
+                                    st.download_button(
+                                        label=f"CSV ({target_m})",
+                                        data=csv_grab,
+                                        file_name=f"Grab_Summary_{clean_m_str}_{selected_branch.replace(' ', '_')}.csv",
+                                        mime="text/csv",
+                                        key=f"btn_dl_grab_csv_{m_idx}",
+                                        use_container_width=True
+                                    )
+                                    
+                                html_grab_bytes = generate_interactive_html_report_bytes(
+                                    grab_raw_df=df,
+                                    panda_raw_df=None,
+                                    g_date=date_col,
+                                    p_date='Date',
+                                    g_merch=merchant_col,
+                                    p_outlet='Outlet Name',
+                                    g_sales=net_sales_col,
+                                    p_sales='Net Sales',
+                                    p_orders='Orders',
+                                    report_mode="GRAB",
+                                    initial_branch=selected_branch,
+                                    initial_month=target_m
+                                )
+                                with col_dl_g2:
+                                    st.download_button(
+                                        label=f"Web (.html) ({target_m})",
+                                        data=html_grab_bytes,
+                                        file_name=f"Grab_Executive_Report_{clean_m_str}_{selected_branch.replace(' ', '_')}.html",
+                                        mime="text/html",
+                                        help=f"Interactive standalone webpage for Grab {target_m} summary!",
+                                        key=f"btn_dl_grab_html_{m_idx}",
+                                        use_container_width=True
+                                    )
+                            
+                            if not is_side_by_side:
+                                st.divider()
+                        
         with col2:
-            st.subheader("ℹ️ Instructions")
+            st.subheader("Instructions")
             st.info("""
             **Steps:**
-            1. Export CSV file(s) from Grab (up to 10)
+            1. Export CSV file(s) from Grab (single or multiple months)
             2. Upload the file(s) above
-            3. Use the **Filter by Branch** dropdown to select a branch or **ALL**
-            4. Review and download summary reports
+            3. Use **Filter by Branch** to select branch or **ALL**
+            4. Use **Filter by Month** to view an individual month or **Separate Tables per Month**
+            5. Review and download monthly summary reports
             """)
     
     # ==================== PANDA CSV TAB ====================
@@ -1427,137 +1856,246 @@ def create_report_page():
             if os.path.exists(panda_img_path):
                 st.image(panda_img_path, width=38)
         with head_col2:
-            st.subheader("Upload FoodPanda CSV File")
+            st.subheader("Upload FoodPanda CSV File(s)")
         col1, col2 = st.columns([2, 1])
         
         with col1:
             uploaded_file_panda = st.file_uploader(
-                "Choose a Panda CSV file",
+                "Choose Panda CSV file(s)",
                 type="csv",
-                help="Upload your exported Panda CSV file",
+                accept_multiple_files=True,
+                help="Upload exported Panda CSV file(s)",
                 key="panda_uploader"
             )
             
-            if uploaded_file_panda is not None:
-                st.success(f"✅ File uploaded: {uploaded_file_panda.name}")
+            if uploaded_file_panda:
+                p_file_count = len(uploaded_file_panda) if isinstance(uploaded_file_panda, list) else 1
+                st.success(f"{p_file_count} file(s) uploaded successfully")
                 
                 col_a, col_b, col_c = st.columns(3)
+                p_total_size = sum(f.size for f in uploaded_file_panda) / 1024 if isinstance(uploaded_file_panda, list) else uploaded_file_panda.size / 1024
                 with col_a:
-                    st.metric("File Name", uploaded_file_panda.name)
+                    st.metric("Total Files", p_file_count)
                 with col_b:
-                    st.metric("File Size", f"{uploaded_file_panda.size / 1024:.1f} KB")
+                    st.metric("Total Size", f"{p_total_size:.1f} KB")
                 with col_c:
                     st.metric("Status", "Ready")
                 
                 df_panda, date_col_panda, outlet_col, sales_col_panda, orders_col = process_panda_data(uploaded_file_panda, panda_branch_map)
                 
                 if df_panda is not None:
-                    selected_panda_branch = st.session_state.get("panda_branch_filter", "ALL")
+                    # Detect all available months in FoodPanda CSV(s)
+                    avail_months_p = get_available_months(df_panda, date_col_panda)
+                    if avail_months_p:
+                        months_badge_p = ", ".join([f"**{m}**" for m in avail_months_p])
+                        st.info(f"**Detected Months in CSV:** {months_badge_p}")
+
+                    # SECTION: FILTERS (Branch & Month)
+                    filter_col1_p, filter_col2_p = st.columns(2)
                     
+                    panda_branch_options = ["ALL", "Angeles City", "Caloocan City", "Quezon City", "San Fernando City"]
+                    other_panda_branches = [b for b in df_panda['Branch'].unique() if b not in panda_branch_options]
+                    if other_panda_branches:
+                        panda_branch_options.extend(sorted(other_panda_branches))
+                        
+                    with filter_col1_p:
+                        st.markdown("##### Filter by Branch")
+                        selected_panda_branch = st.selectbox(
+                            "Select Branch",
+                            options=panda_branch_options,
+                            key="panda_branch_filter"
+                        )
+
+                    # Month filter options for Panda
+                    if len(avail_months_p) > 1:
+                        month_filter_options_p = ["All Months (Separate Tables per Month)"] + avail_months_p
+                    elif len(avail_months_p) == 1:
+                        month_filter_options_p = avail_months_p
+                    else:
+                        month_filter_options_p = ["ALL"]
+
+                    with filter_col2_p:
+                        st.markdown("##### Filter by Month / View Mode")
+                        selected_panda_month = st.selectbox(
+                            "Select Month View",
+                            options=month_filter_options_p,
+                            key="panda_month_filter"
+                        )
+
+                    # Branch-filtered dataframe
                     if selected_panda_branch != "ALL":
                         filtered_df_panda = df_panda[df_panda['Branch'] == selected_panda_branch]
                     else:
                         filtered_df_panda = df_panda.copy()
                         
                     # SECTION 1: Raw Data Preview
-                    st.subheader("📋 Raw Data Preview")
+                    st.divider()
+                    st.subheader("Raw Data Preview")
                     st.dataframe(df_panda, use_container_width=True, hide_index=True)
                     
                     st.divider()
                     
-                    # SECTION 2: Summary Statistics
-                    st.subheader(f"📊 Summary ({selected_panda_branch})")
-                    
-                    total_sales = filtered_df_panda[sales_col_panda].sum()
-                    total_orders = filtered_df_panda[orders_col].sum()
-                    
-                    stat_col1, stat_col2, stat_col3 = st.columns(3)
-                    with stat_col1:
-                        st.metric("Total Net Sales", f"₱{total_sales:,.2f}")
-                    with stat_col2:
-                        st.metric("Total Orders", f"{int(total_orders):,}")
-                    with stat_col3:
-                        st.metric("Average per Order", f"₱{total_sales / total_orders:,.2f}" if total_orders > 0 else "₱0.00")
-                    
-                    # Weekly Net Sales metrics for every available week
-                    month_names = {1: 'January', 2: 'February', 3: 'March', 4: 'April', 
-                                  5: 'May', 6: 'June', 7: 'July', 8: 'August',
-                                  9: 'September', 10: 'October', 11: 'November', 12: 'December'}
-                    valid_months_p = filtered_df_panda[date_col_panda].dt.month.dropna()
-                    m_name_p = month_names[int(valid_months_p.mode()[0])] if not valid_months_p.empty else "Month"
-                    
-                    week_order = ['Week 1', 'Week 2', 'Week 3', 'Week 4']
-                    avail_weeks_p = [w for w in week_order if w in filtered_df_panda['Week'].dropna().unique()]
-                    
-                    if avail_weeks_p:
-                        st.markdown("##### 🗓️ Weekly Net Sales Breakdown")
-                        w_cols_p = st.columns(len(avail_weeks_p))
-                        for idx, w in enumerate(avail_weeks_p):
-                            w_sales_p = filtered_df_panda[filtered_df_panda['Week'] == w][sales_col_panda].sum()
-                            with w_cols_p[idx]:
-                                st.metric(f"{m_name_p} {w} Net Sales", f"₱{w_sales_p:,.2f}")
-
-                    st.divider()
-                    
-                    # BRANCH FILTER DROPDOWN
-                    panda_branch_options = ["ALL", "Angeles City", "Caloocan City", "Quezon City", "San Fernando City"]
-                    other_panda_branches = [b for b in df_panda['Branch'].unique() if b not in panda_branch_options]
-                    if other_panda_branches:
-                        panda_branch_options.extend(sorted(other_panda_branches))
-                        
-                    st.markdown("##### 🏬 Filter by Branch")
-                    st.selectbox(
-                        "Select Branch",
-                        options=panda_branch_options,
-                        key="panda_branch_filter"
-                    )
-
-                    # SECTION 3: Pivot Table with Overall Total Row
-                    st.subheader(f"📈 Summary by Outlet & Week ({selected_panda_branch})")
-                    
-                    # Display available weeks indicator badge
-                    avail_w_p = [w for w in ['Week 1', 'Week 2', 'Week 3', 'Week 4'] if w in df_panda['Week'].dropna().unique()]
-                    if avail_w_p:
-                        avail_w_p_str = ", ".join([f"**{m_name_p} {w}**" for w in avail_w_p])
-                        st.info(f"🗓️ **Available Weeks in CSV:** {avail_w_p_str}")
-
-                    panda_summary_tbl = build_panda_summary_table(df_panda, date_col_panda, outlet_col, sales_col_panda, orders_col, selected_panda_branch)
-                    
-                    if panda_summary_tbl is None or panda_summary_tbl.empty:
-                        st.info(f"ℹ️ No order records found for branch: **{selected_panda_branch}**")
-                    else:
-                        formatted_panda_summary = panda_summary_tbl.copy()
-                        for c in formatted_panda_summary.columns:
-                            if c not in ['Branch', 'Outlet Name']:
-                                formatted_panda_summary[c] = formatted_panda_summary[c].apply(lambda x: f"{int(round(x)):,}")
-                        
-                        st.dataframe(formatted_panda_summary, use_container_width=True, hide_index=True)
-                        
-                        # Individual download button for Panda
-                        csv_panda = formatted_panda_summary.to_csv(index=False).encode('utf-8')
-                        st.download_button(
-                            label="📥 Download FoodPanda Summary CSV",
-                            data=csv_panda,
-                            file_name=f"FoodPanda_Summary_{selected_panda_branch.replace(' ', '_')}.csv",
-                            mime="text/csv",
-                            key="btn_dl_panda_csv"
+                    # SECTION 2: MASTER MULTI-MONTH DOWNLOAD (If multiple months)
+                    if len(avail_months_p) > 1:
+                        st.markdown("### All-in-One Multi-Month Web Report")
+                        st.info(f"**Multi-Month Detected ({', '.join(avail_months_p)})**: You can download all months in **1 single HTML file**. Inside the file, you can view all months together on 1 screen or filter by individual month!")
+                        all_panda_master_html = generate_interactive_html_report_bytes(
+                            grab_raw_df=None,
+                            panda_raw_df=df_panda,
+                            g_date='Date',
+                            p_date=date_col_panda,
+                            g_merch='Merchant',
+                            p_outlet=outlet_col,
+                            g_sales='Net Sales',
+                            p_sales=sales_col_panda,
+                            p_orders=orders_col,
+                            report_mode="PANDA",
+                            initial_branch=selected_panda_branch,
+                            initial_month="ALL"
                         )
+                        st.download_button(
+                            label=f"Download All Months in 1 HTML File ({' & '.join(avail_months_p)})",
+                            data=all_panda_master_html,
+                            file_name=f"FoodPanda_All_Months_Executive_Report_{selected_panda_branch.replace(' ', '_')}.html",
+                            mime="text/html",
+                            help="Interactive all-in-one HTML report containing all detected months with live in-file month switcher (view all months together or individually)!",
+                            key="btn_dl_all_panda_html_master",
+                            use_container_width=True
+                        )
+                        st.divider()
+
+                    # SECTION 2 & 3: SUMMARY METRICS & TABLES
+                    if selected_panda_month == "All Months (Separate Tables per Month)":
+                        months_to_render_p = avail_months_p
+                        is_multi_table_p = True
+                    else:
+                        months_to_render_p = [selected_panda_month]
+                        is_multi_table_p = False
+
+                    month_names_dict_p = {1: 'January', 2: 'February', 3: 'March', 4: 'April', 
+                                         5: 'May', 6: 'June', 7: 'July', 8: 'August',
+                                         9: 'September', 10: 'October', 11: 'November', 12: 'December'}
+
+                    # Layout Rule: If exactly 2 months -> Side-by-Side columns. If 1 or 3+ months -> Stack view.
+                    is_side_by_side_p = (len(months_to_render_p) == 2)
+                    if is_side_by_side_p:
+                        col_p1, col_p2 = st.columns(2)
+                        col_containers_p = [col_p1, col_p2]
+                    else:
+                        col_containers_p = [None] * len(months_to_render_p)
+
+                    for m_idx, target_m in enumerate(months_to_render_p):
+                        col_target_p = col_containers_p[m_idx] if is_side_by_side_p else None
+                        
+                        ctx_p = col_target_p if col_target_p is not None else st.container()
+                        with ctx_p:
+                            if target_m not in ["ALL", "All Months (Separate Tables per Month)"]:
+                                m_df_p = filtered_df_panda[filtered_df_panda['Month_Year'] == target_m]
+                            else:
+                                m_df_p = filtered_df_panda.copy()
+
+                            table_title_prefix = f"Table {m_idx + 1}: " if is_multi_table_p else ""
+                            st.subheader(f"{table_title_prefix}{target_m} Summary ({selected_panda_branch})")
+                            
+                            m_total_sales_p = m_df_p[sales_col_panda].sum() if not m_df_p.empty else 0
+                            m_total_orders_p = m_df_p[orders_col].sum() if not m_df_p.empty else 0
+                            
+                            stat_col1, stat_col2, stat_col3 = st.columns(3)
+                            with stat_col1:
+                                st.metric("Total Net Sales", f"₱{m_total_sales_p:,.2f}")
+                            with stat_col2:
+                                st.metric("Total Orders", f"{int(m_total_orders_p):,}")
+                            with stat_col3:
+                                st.metric("Avg / Order", f"₱{m_total_sales_p / m_total_orders_p:,.2f}" if m_total_orders_p > 0 else "₱0.00")
+                            
+                            # Weekly breakdown metrics
+                            if not m_df_p.empty:
+                                valid_m_num_p = m_df_p[date_col_panda].dt.month.dropna()
+                                m_disp_name_p = month_names_dict_p[int(valid_m_num_p.mode()[0])] if not valid_m_num_p.empty else target_m.split()[0]
+                                week_order = ['Week 1', 'Week 2', 'Week 3', 'Week 4']
+                                avail_weeks_p = [w for w in week_order if w in m_df_p['Week'].dropna().unique()]
+                                
+                                if avail_weeks_p:
+                                    st.markdown(f"###### {target_m} Weekly Breakdown")
+                                    w_cols_p = st.columns(len(avail_weeks_p))
+                                    for idx, w in enumerate(avail_weeks_p):
+                                        w_sales_p = m_df_p[m_df_p['Week'] == w][sales_col_panda].sum()
+                                        with w_cols_p[idx]:
+                                            st.metric(f"{w}", f"₱{w_sales_p:,.2f}")
+
+                            panda_summary_tbl = build_panda_summary_table(df_panda, date_col_panda, outlet_col, sales_col_panda, orders_col, selected_panda_branch, selected_month=target_m)
+                            
+                            if panda_summary_tbl is None or panda_summary_tbl.empty:
+                                st.info(f"No order records found for {target_m} and branch: **{selected_panda_branch}**")
+                            else:
+                                formatted_panda_summary = panda_summary_tbl.copy()
+                                for c in formatted_panda_summary.columns:
+                                    if c not in ['Branch', 'Outlet Name']:
+                                        formatted_panda_summary[c] = formatted_panda_summary[c].apply(lambda x: f"{int(round(x)):,}" if pd.notna(x) and str(x) != '' else "")
+                                
+                                st.dataframe(formatted_panda_summary, use_container_width=True, hide_index=True)
+                                
+                                # Individual download options for this month
+                                st.markdown(f"##### Download {target_m} Reports")
+                                col_dl_p1, col_dl_p2 = st.columns(2)
+                                
+                                csv_panda = formatted_panda_summary.to_csv(index=False).encode('utf-8')
+                                clean_m_str_p = target_m.replace(' ', '_')
+                                with col_dl_p1:
+                                    st.download_button(
+                                        label=f"CSV ({target_m})",
+                                        data=csv_panda,
+                                        file_name=f"FoodPanda_Summary_{clean_m_str_p}_{selected_panda_branch.replace(' ', '_')}.csv",
+                                        mime="text/csv",
+                                        key=f"btn_dl_panda_csv_{m_idx}",
+                                        use_container_width=True
+                                    )
+                                    
+                                html_panda_bytes = generate_interactive_html_report_bytes(
+                                    grab_raw_df=None,
+                                    panda_raw_df=df_panda,
+                                    g_date='Date',
+                                    p_date=date_col_panda,
+                                    g_merch='Merchant',
+                                    p_outlet=outlet_col,
+                                    g_sales='Net Sales',
+                                    p_sales=sales_col_panda,
+                                    p_orders=orders_col,
+                                    report_mode="PANDA",
+                                    initial_branch=selected_panda_branch,
+                                    initial_month=target_m
+                                )
+                                with col_dl_p2:
+                                    st.download_button(
+                                        label=f"Web (.html) ({target_m})",
+                                        data=html_panda_bytes,
+                                        file_name=f"FoodPanda_Executive_Report_{clean_m_str_p}_{selected_panda_branch.replace(' ', '_')}.html",
+                                        mime="text/html",
+                                        help=f"Interactive standalone webpage for FoodPanda {target_m} summary!",
+                                        key=f"btn_dl_panda_html_{m_idx}",
+                                        use_container_width=True
+                                    )
+                                    
+                            if not is_side_by_side_p:
+                                st.divider()
                         
         with col2:
-            st.subheader("ℹ️ Instructions")
+            st.subheader("Instructions")
             st.info("""
             **Steps:**
-            1. Export CSV from Panda
-            2. Upload the file
-            3. Use the **Filter by Branch** dropdown to select a branch or **ALL**
-            4. Review and download summary reports
+            1. Export CSV file(s) from FoodPanda (single or multiple months)
+            2. Upload the file(s) above
+            3. Use **Filter by Branch** to select branch or **ALL**
+            4. Use **Filter by Month** to view an individual month or **Separate Tables per Month**
+            5. Review and download monthly summary reports
             """)
 
     # ==================== COMBINED GRAB / PANDA TAB ====================
     with tab_combined:
         head_col1, head_col2 = st.columns([0.08, 0.92])
         with head_col1:
-            st.write("📥")
+            if os.path.exists(grab_img_path):
+                st.image(grab_img_path, width=38)
         with head_col2:
             st.subheader("Grab & FoodPanda Combined Summary Download")
             
@@ -1566,7 +2104,7 @@ def create_report_page():
         # Dedicated Uploaders for Combined Tab
         col_u1, col_u2 = st.columns(2)
         with col_u1:
-            st.markdown("##### 🛵 Upload Grab CSV File(s)")
+            st.markdown("##### Upload Grab CSV File(s)")
             comb_grab_files = st.file_uploader(
                 "Choose Grab CSV file(s)",
                 type="csv",
@@ -1575,12 +2113,12 @@ def create_report_page():
                 key="combined_grab_uploader"
             )
         with col_u2:
-            st.markdown("##### 🐼 Upload FoodPanda CSV File")
+            st.markdown("##### Upload FoodPanda CSV File(s)")
             comb_panda_file = st.file_uploader(
-                "Choose FoodPanda CSV file",
+                "Choose FoodPanda CSV file(s)",
                 type="csv",
-                accept_multiple_files=False,
-                help="Upload exported FoodPanda CSV file",
+                accept_multiple_files=True,
+                help="Upload exported FoodPanda CSV file(s)",
                 key="combined_panda_uploader"
             )
 
@@ -1594,38 +2132,27 @@ def create_report_page():
         has_panda = bool(panda_file)
         
         # Display Upload Status Checklist
-        st.subheader("📋 Active Upload Status")
+        st.subheader("Active Upload Status")
         col_status1, col_status2 = st.columns(2)
         with col_status1:
             if has_grab:
-                st.success(f"✅ **Grab CSV**: {len(grab_files)} file(s) active")
+                g_cnt = len(grab_files) if isinstance(grab_files, list) else 1
+                st.success(f"**Grab CSV**: {g_cnt} file(s) active")
             else:
-                st.info("ℹ️ **Grab CSV**: No file uploaded")
+                st.info("**Grab CSV**: No file uploaded")
                 
         with col_status2:
             if has_panda:
-                st.success("✅ **FoodPanda CSV**: File active")
+                p_cnt = len(panda_file) if isinstance(panda_file, list) else 1
+                st.success(f"**FoodPanda CSV**: {p_cnt} file(s) active")
             else:
-                st.info("ℹ️ **FoodPanda CSV**: No file uploaded")
+                st.info("**FoodPanda CSV**: No file uploaded")
                 
         st.divider()
         
-        # REMOVED BOTH-FILES RESTRICTION: Require AT LEAST ONE file (Grab or FoodPanda)
         if not (has_grab or has_panda):
-            st.info("ℹ️ Please upload at least one CSV file (Grab or FoodPanda) above to view preview and download reports.")
+            st.info("Please upload at least one CSV file (Grab or FoodPanda) above to view preview and download reports.")
         else:
-            st.subheader("🏬 Select Branch for Download")
-            
-            branch_options_combined = ["ALL", "Angeles City", "Caloocan City", "Quezon City", "San Fernando City"]
-            selected_combined_branch = st.selectbox(
-                "Filter Branch (Select 'ALL' or a specific branch)",
-                options=branch_options_combined,
-                index=0,
-                key="combined_branch_filter"
-            )
-            
-            st.divider()
-            
             # Process Grab data if active
             if has_grab:
                 grab_df, g_date, g_merch, g_sales = process_grab_data(grab_files, grab_branch_map)
@@ -1637,63 +2164,145 @@ def create_report_page():
                 panda_df, p_date, p_outlet, p_sales, p_orders = process_panda_data(panda_file, panda_branch_map)
             else:
                 panda_df, p_date, p_outlet, p_sales, p_orders = None, 'Date', 'Outlet Name', 'Net Sales', 'Orders'
-                
-            grab_tbl = build_grab_summary_table(grab_df, g_date, g_merch, g_sales, selected_combined_branch)
-            panda_tbl = build_panda_summary_table(panda_df, p_date, p_outlet, p_sales, p_orders, selected_combined_branch)
+
+            # Detect available months across both platforms
+            comb_months_g = get_available_months(grab_df, g_date) if has_grab and grab_df is not None else []
+            comb_months_p = get_available_months(panda_df, p_date) if has_panda and panda_df is not None else []
+            combined_avail_months = sort_month_keys_chronologically(comb_months_g + comb_months_p)
+
+            if combined_avail_months:
+                comb_badge = ", ".join([f"**{m}**" for m in combined_avail_months])
+                st.info(f"**Detected Months across CSVs:** {comb_badge}")
+
+            # FILTERS: Branch & Month
+            col_bf1, col_bf2 = st.columns(2)
             
-            st.subheader(f"👁️ Single-Sheet Side-by-Side Full-Screen Preview ({selected_combined_branch})")
-            st.info("💡 **Full Screen Tip**: Hover over the combined table below and click the **Full Screen icon** (⛶) at the top-right to view tables across your full screen!")
-            
-            combined_preview_df = build_combined_side_by_side_preview(grab_tbl, panda_tbl)
-            st.dataframe(combined_preview_df, use_container_width=True, hide_index=True)
+            with col_bf1:
+                st.markdown("##### Filter by Branch")
+                branch_options_combined = ["ALL", "Angeles City", "Caloocan City", "Quezon City", "San Fernando City"]
+                all_b_set = set()
+                if grab_df is not None and 'Branch' in grab_df.columns:
+                    all_b_set.update(grab_df['Branch'].unique())
+                if panda_df is not None and 'Branch' in panda_df.columns:
+                    all_b_set.update(panda_df['Branch'].unique())
+                other_b = [b for b in all_b_set if b not in branch_options_combined]
+                if other_b:
+                    branch_options_combined.extend(sorted(other_b))
+                    
+                selected_combined_branch = st.selectbox(
+                    "Select Branch",
+                    options=branch_options_combined,
+                    index=0,
+                    key="combined_branch_filter"
+                )
+
+            with col_bf2:
+                st.markdown("##### Filter by Month / View Mode")
+                if len(combined_avail_months) > 1:
+                    comb_month_options = ["All Months (Separate Tables per Month)"] + combined_avail_months
+                elif len(combined_avail_months) == 1:
+                    comb_month_options = combined_avail_months
+                else:
+                    comb_month_options = ["ALL"]
+
+                selected_combined_month = st.selectbox(
+                    "Select Month View",
+                    options=comb_month_options,
+                    key="combined_month_filter"
+                )
             
             st.divider()
-            
-            # Generate Download Bytes
-            excel_bytes = generate_single_sheet_excel_bytes(grab_tbl, panda_tbl, selected_combined_branch)
-            csv_bytes = generate_combined_csv_bytes(grab_tbl, panda_tbl, selected_combined_branch)
-            
+
             # Ensure valid DataFrames for HTML generator
             html_grab_df = grab_df if grab_df is not None else pd.DataFrame(columns=['Branch', g_merch, g_date, g_sales])
             html_panda_df = panda_df if panda_df is not None else pd.DataFrame(columns=['Branch', p_outlet, p_date, p_sales, p_orders])
-            
-            html_bytes = generate_interactive_html_report_bytes(
-                html_grab_df, html_panda_df, g_date, p_date, g_merch, p_outlet, g_sales, p_sales, p_orders
-            )
-            
-            st.subheader("📥 Download Options (Single Sheet & Executive Web Page)")
-            dl_col1, dl_col2, dl_col3 = st.columns(3)
-            with dl_col1:
-                st.download_button(
-                    label="📊 Download Excel Summary (.xlsx)",
-                    data=excel_bytes,
-                    file_name=f"Grab_Panda_SideBySide_Summary_{selected_combined_branch.replace(' ', '_')}.xlsx",
-                    mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
-                    help="Single sheet containing Grab & FoodPanda side-by-side summary!",
-                    key="btn_dl_single_excel"
+
+            if len(combined_avail_months) > 1:
+                st.markdown("### All-in-One Multi-Month Side-by-Side Web Report")
+                st.info(f"**Multi-Month Detected ({', '.join(combined_avail_months)})**: You can download all months in **1 single HTML file**. Inside the file, you can view all months side-by-side on 1 screen or filter by individual month!")
+                all_comb_master_bytes = generate_interactive_html_report_bytes(
+                    html_grab_df, html_panda_df, g_date, p_date, g_merch, p_outlet, g_sales, p_sales, p_orders,
+                    report_mode="COMBINED", initial_branch=selected_combined_branch, initial_month="ALL"
                 )
-            with dl_col2:
                 st.download_button(
-                    label="📄 Download CSV Summary (.csv)",
-                    data=csv_bytes,
-                    file_name=f"Grab_Panda_SideBySide_Summary_{selected_combined_branch.replace(' ', '_')}.csv",
-                    mime="text/csv",
-                    key="btn_dl_combined_single_csv"
-                )
-            with dl_col3:
-                st.download_button(
-                    label="🌐 Download Interactive Web Report (.html)",
-                    data=html_bytes,
-                    file_name=f"AirKitchen_Executive_Report_{selected_combined_branch.replace(' ', '_')}.html",
+                    label=f"Download All Months in 1 HTML File ({' & '.join(combined_avail_months)})",
+                    data=all_comb_master_bytes,
+                    file_name=f"AirKitchen_All_Months_Executive_Report_{selected_combined_branch.replace(' ', '_')}.html",
                     mime="text/html",
-                    help="Interactive standalone webpage for executive presentation!",
-                    key="btn_dl_interactive_html"
+                    help="Interactive all-in-one HTML report containing all detected months with side-by-side tables and live in-file month switcher (view all months together or individually)!",
+                    key="btn_dl_all_combined_html_master",
+                    use_container_width=True
                 )
+                st.divider()
+
+            # Determine month rendering list
+            if selected_combined_month == "All Months (Separate Tables per Month)":
+                comb_months_to_render = combined_avail_months
+                is_comb_multi_table = True
+            else:
+                comb_months_to_render = [selected_combined_month]
+                is_comb_multi_table = False
+
+            for c_idx, target_m in enumerate(comb_months_to_render):
+                table_title_prefix = f"Table {c_idx + 1}: " if is_comb_multi_table else ""
+                st.subheader(f"{table_title_prefix}{target_m} Side-by-Side Full-Screen Preview ({selected_combined_branch})")
+                st.info("**Full Screen Tip**: Hover over the combined table below and click the **Full Screen icon** at the top-right to view tables across your full screen!")
+
+                grab_tbl = build_grab_summary_table(grab_df, g_date, g_merch, g_sales, selected_combined_branch, selected_month=target_m)
+                panda_tbl = build_panda_summary_table(panda_df, p_date, p_outlet, p_sales, p_orders, selected_combined_branch, selected_month=target_m)
+
+                combined_preview_df = build_combined_side_by_side_preview(grab_tbl, panda_tbl)
+                st.dataframe(combined_preview_df, use_container_width=True, hide_index=True)
+                
+                # Generate Download Bytes
+                clean_m_str = target_m.replace(' ', '_')
+                excel_bytes = generate_single_sheet_excel_bytes(grab_tbl, panda_tbl, selected_combined_branch, sheet_title=f"{target_m[:25]} Summary")
+                csv_bytes = generate_combined_csv_bytes(grab_tbl, panda_tbl, selected_combined_branch)
+                
+                # Ensure valid DataFrames for HTML generator
+                html_grab_df = grab_df if grab_df is not None else pd.DataFrame(columns=['Branch', g_merch, g_date, g_sales])
+                html_panda_df = panda_df if panda_df is not None else pd.DataFrame(columns=['Branch', p_outlet, p_date, p_sales, p_orders])
+                
+                html_bytes = generate_interactive_html_report_bytes(
+                    html_grab_df, html_panda_df, g_date, p_date, g_merch, p_outlet, g_sales, p_sales, p_orders,
+                    report_mode="COMBINED", initial_branch=selected_combined_branch, initial_month=target_m
+                )
+                
+                st.markdown(f"##### Download {target_m} Reports (Single Sheet & Executive Web Page)")
+                dl_col1, dl_col2, dl_col3 = st.columns(3)
+                with dl_col1:
+                    st.download_button(
+                        label=f"Download Excel Summary ({target_m})",
+                        data=excel_bytes,
+                        file_name=f"Grab_Panda_SideBySide_{clean_m_str}_{selected_combined_branch.replace(' ', '_')}.xlsx",
+                        mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+                        help="Single sheet containing Grab & FoodPanda side-by-side summary!",
+                        key=f"btn_dl_single_excel_{c_idx}"
+                    )
+                with dl_col2:
+                    st.download_button(
+                        label=f"Download CSV Summary ({target_m})",
+                        data=csv_bytes,
+                        file_name=f"Grab_Panda_SideBySide_{clean_m_str}_{selected_combined_branch.replace(' ', '_')}.csv",
+                        mime="text/csv",
+                        key=f"btn_dl_combined_single_csv_{c_idx}"
+                    )
+                with dl_col3:
+                    st.download_button(
+                        label=f"Download Web Report (.html) ({target_m})",
+                        data=html_bytes,
+                        file_name=f"AirKitchen_Executive_Report_{clean_m_str}_{selected_combined_branch.replace(' ', '_')}.html",
+                        mime="text/html",
+                        help="Interactive standalone webpage for executive presentation!",
+                        key=f"btn_dl_interactive_html_{c_idx}"
+                    )
+
+                st.divider()
 
 if __name__ == "__main__":
     st.set_page_config(
         page_title="Create Report - AirKitchen",
-        page_icon="📊",
+        page_icon=None,
         layout="wide"
     )
     create_report_page()

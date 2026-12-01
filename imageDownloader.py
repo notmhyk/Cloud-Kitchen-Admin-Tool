@@ -5,7 +5,14 @@ import os
 import re
 import requests
 import zipfile
-from PIL import Image
+from PIL import Image, ImageOps
+
+# Register HEIC/HEIF decoders if available
+try:
+    import pillow_heif
+    pillow_heif.register_heif_opener()
+except ImportError:
+    pass
 
 # Sanitize string to create a valid, safe Windows/OS filename
 def sanitize_filename(name: str) -> str:
@@ -29,10 +36,20 @@ def download_image_bytes(url: str, timeout: int = 25) -> bytes | None:
 # Convert raw image bytes to PNG format bytes
 def convert_to_png_bytes(raw_bytes: bytes) -> bytes | None:
     try:
-        with Image.open(io.BytesIO(raw_bytes)) as img:
+        with Image.open(io.BytesIO(raw_bytes)) as orig_img:
+            img = ImageOps.exif_transpose(orig_img)
+            try:
+                img.seek(0)
+            except Exception:
+                pass
+            if img.mode == "CMYK":
+                img = img.convert("RGB")
             png_io = io.BytesIO()
-            png_img = img.convert("RGBA")
-            png_img.save(png_io, format="PNG")
+            if img.mode in ("RGBA", "LA") or (img.mode == "P" and "transparency" in img.info):
+                png_img = img.convert("RGBA")
+            else:
+                png_img = img.convert("RGB")
+            png_img.save(png_io, format="PNG", optimize=True)
             return png_io.getvalue()
     except Exception as e:
         print(f"Error converting image to PNG: {e}")
@@ -57,7 +74,7 @@ def auto_detect_columns(columns: list[str]) -> tuple[str | None, str | None]:
     return name_col, photo_col
 
 def image_downloader_page():
-    st.title("🖼️ Image Downloader")
+    st.title("Image Downloader")
     st.markdown(
         """
         Upload your raw CSV file containing **Itemname** and **Photo1** (Image URL) columns. 
@@ -95,7 +112,7 @@ def image_downloader_page():
             st.error(f"Failed to read file: {e}")
             return
 
-        st.subheader("📋 Column Mapping & Settings")
+        st.subheader("Column Mapping & Settings")
         cols = list(df.columns)
         
         detected_name_col, detected_photo_col = auto_detect_columns(cols)
@@ -127,7 +144,7 @@ def image_downloader_page():
 
         st.markdown("---")
         
-        if st.button("🚀 Start Image Download", type="primary", use_container_width=True):
+        if st.button("Start Image Download", type="primary", use_container_width=True):
             output_rows = []
             seen_filenames: dict[str, int] = {}
             
@@ -223,7 +240,7 @@ def image_downloader_page():
             
             zip_buffer.seek(0)
             
-            st.success("🎉 All images downloaded and zip package created successfully!")
+            st.success("All images downloaded and zip package created successfully!")
             
             # Display summary metrics
             m1, m2, m3 = st.columns(3)
@@ -231,9 +248,9 @@ def image_downloader_page():
             m2.metric("Failed Downloads", failed_count)
             m3.metric("Skipped / Guide Rows", skipped_count)
             
-            st.markdown("### 📥 Download Output ZIP Archive")
+            st.markdown("### Download Output ZIP Archive")
             st.download_button(
-                label="📦 Download ZIP Archive (Contains urlToImg.csv & dwnldImg/)",
+                label="Download ZIP Archive (Contains urlToImg.csv & dwnldImg/)",
                 data=zip_buffer.getvalue(),
                 file_name="ImageDownloader_Output.zip",
                 mime="application/zip",
@@ -241,7 +258,7 @@ def image_downloader_page():
                 type="primary"
             )
 
-            st.markdown("### 📄 Summary CSV Preview (`urlToImg.csv`)")
+            st.markdown("### Summary CSV Preview (`urlToImg.csv`)")
             st.dataframe(out_df, use_container_width=True)
 
 if __name__ == "__main__":
