@@ -20,6 +20,8 @@ def normalize_name(val):
 # Load Grab branch mappings from mapping/mapping proj.csv (VLOOKUP source)
 def load_grab_branch_mappings():
     mapping_file = os.path.join("mapping", "mapping proj.csv")
+    if not os.path.exists(mapping_file):
+        mapping_file = os.path.join("mapping", "mapping proj.sample.csv")
     grab_map = {}
     panda_map = {}
     

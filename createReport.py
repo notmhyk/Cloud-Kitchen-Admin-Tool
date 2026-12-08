@@ -196,6 +196,8 @@ def sort_month_keys_chronologically(month_keys):
 
 def load_branch_mappings():
     mapping_file = os.path.join("mapping", "mapping proj.csv")
+    if not os.path.exists(mapping_file):
+        mapping_file = os.path.join("mapping", "mapping proj.sample.csv")
     grab_map = {}
     panda_map = {}
     

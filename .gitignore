@@ -29,3 +29,7 @@ htmlcov/
 # OS generated files
 .DS_Store
 Thumbs.db
+
+# Local, company-specific data (not committed)
+mapping/mapping proj.csv
+.streamlit/credentials.toml
