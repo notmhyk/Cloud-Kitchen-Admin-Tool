@@ -375,7 +375,7 @@ def add_new_menu_page():
 
 if __name__ == "__main__":
     st.set_page_config(
-        page_title="Add New Menu - AirKitchen",
+        page_title="Add New Menu - CloudKitchen Admin Tool",
         page_icon=None,
         layout="wide"
     )

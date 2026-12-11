@@ -33,3 +33,8 @@ Thumbs.db
 # Local, company-specific data (not committed)
 mapping/mapping proj.csv
 .streamlit/credentials.toml
+
+# Local secrets & environment files (never commit)
+.env
+.env.*
+.streamlit/secrets.toml

@@ -1,5 +1,6 @@
 import streamlit as st
 from PIL import Image
+import hmac
 import os
 
 from dashboard import dashboard_page
@@ -13,7 +14,7 @@ from imageRenamer import image_renamer_page
 from style import apply_custom_styles
 
 # Load tab icon image if available
-image_path = os.path.join("images", "AirKitchen.jpg")
+image_path = os.path.join("images", "CloudKitchen.jpg")
 try:
     page_icon_img = Image.open(image_path)
 except Exception:
@@ -21,7 +22,7 @@ except Exception:
 
 # Page configuration
 st.set_page_config(
-    page_title="AirKitchen - Report Maker",
+    page_title="CloudKitchen Admin Tool",
     page_icon=page_icon_img,
     layout="wide",
     initial_sidebar_state="expanded"
@@ -30,8 +31,76 @@ st.set_page_config(
 # Apply custom styles from style.py
 apply_custom_styles()
 
+def get_configured_password():
+    """Read APP_PASSWORD from Streamlit secrets or environment variables."""
+    try:
+        secret_pw = st.secrets.get("APP_PASSWORD")
+        if secret_pw:
+            return str(secret_pw)
+    except Exception:
+        pass
+
+    env_pw = os.environ.get("APP_PASSWORD")
+    if env_pw:
+        return env_pw
+
+    return None
+
+
+def require_password():
+    """Gate access behind a password check; returns True once authenticated."""
+    if st.session_state.get("authenticated", False):
+        return True
+
+    expected_password = get_configured_password()
+
+    _, center_col, _ = st.columns([1, 1.4, 1])
+    with center_col:
+        st.markdown("<br>", unsafe_allow_html=True)
+        if os.path.exists(image_path):
+            logo_c1, logo_c2, logo_c3 = st.columns([1, 1, 1])
+            with logo_c2:
+                st.image(image_path, width=96)
+
+        st.markdown(
+            "<h2 style='text-align: center; margin-bottom: 0.25rem;'>CloudKitchen Admin Tool</h2>"
+            "<p style='text-align: center; opacity: 0.75; margin-top: 0;'>Restricted Access — Enter password to continue</p>",
+            unsafe_allow_html=True,
+        )
+
+        if not expected_password:
+            st.error(
+                "Access is locked because `APP_PASSWORD` is not configured. "
+                "Set `APP_PASSWORD` in `.streamlit/secrets.toml` or as an environment variable."
+            )
+            return False
+
+        with st.form("login_form", clear_on_submit=True):
+            entered_password = st.text_input(
+                "Password",
+                type="password",
+                placeholder="Enter admin password",
+            )
+            submitted = st.form_submit_button("Unlock", type="primary", use_container_width=True)
+
+        if submitted:
+            if hmac.compare_digest(
+                entered_password.encode("utf-8"),
+                expected_password.encode("utf-8"),
+            ):
+                st.session_state["authenticated"] = True
+                st.rerun()
+            else:
+                st.error("Incorrect password. Please try again.")
+
+    return False
+
+
 def main():
-    st.sidebar.title("AirKitchen")
+    if not require_password():
+        return
+
+    st.sidebar.title("CloudKitchen Admin Tool")
     
     # Initialize session state for active page
     if "current_page" not in st.session_state:
@@ -108,6 +177,11 @@ def main():
         key="btn_image_renamer"
     ):
         st.session_state["current_page"] = "Image Renamer"
+        st.rerun()
+
+    st.sidebar.divider()
+    if st.sidebar.button("Lock / Log Out", use_container_width=True, key="btn_logout"):
+        st.session_state["authenticated"] = False
         st.rerun()
 
     # Page routing

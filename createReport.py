@@ -717,11 +717,11 @@ def generate_interactive_html_report_bytes(
         all_branches.remove('Unassigned')
         all_branches.append('Unassigned')
         
-    airkitchen_b64 = get_image_base64(os.path.join("images", "AirKitchen.jpg"))
+    logo_b64 = get_image_base64(os.path.join("images", "CloudKitchen.jpg"))
     grab_b64 = get_image_base64(os.path.join("images", "grab.jpg"))
     panda_b64 = get_image_base64(os.path.join("images", "foodpanda.jpg"))
 
-    header_logo_html = f'<img src="{airkitchen_b64}" class="logo-img" alt="AirKitchen" />' if airkitchen_b64 else '<span class="logo-text">AirKitchen</span>'
+    header_logo_html = f'<img src="{logo_b64}" class="logo-img" alt="CloudKitchen Admin Tool" />' if logo_b64 else '<span class="logo-text">CloudKitchen Admin Tool</span>'
     grab_logo_html = f'<img src="{grab_b64}" class="card-icon" alt="Grab" />' if grab_b64 else ''
     panda_logo_html = f'<img src="{panda_b64}" class="card-icon" alt="FoodPanda" />' if panda_b64 else ''
 
@@ -731,18 +731,18 @@ def generate_interactive_html_report_bytes(
     month_subtitle_suffix = f" • {initial_month}" if initial_month != "ALL" and initial_month != "All Months (Separate Tables per Month)" else ""
 
     if report_mode == 'GRAB':
-        page_title = f"AirKitchen - Grab Executive Sales Summary Report{month_subtitle_suffix}"
-        header_title = "AirKitchen Grab Executive Summary Report"
+        page_title = f"CloudKitchen Admin Tool - Grab Executive Sales Summary Report{month_subtitle_suffix}"
+        header_title = "CloudKitchen Admin Tool - Grab Executive Summary Report"
         header_subtitle = f"Interactive Grab Branch & Merchant Sales Summary{month_subtitle_suffix}"
         badge_html = f'<span style="background: rgba(0, 133, 119, 0.2); color: #2dd4bf; border: 1px solid #008577; padding: 4px 12px; border-radius: 20px; font-size: 12px; font-weight: 700; display: inline-flex; align-items: center; gap: 6px;">{grab_mini_logo_html} Grab Only</span>'
     elif report_mode == 'PANDA':
-        page_title = f"AirKitchen - FoodPanda Executive Sales Summary Report{month_subtitle_suffix}"
-        header_title = "AirKitchen FoodPanda Executive Summary Report"
+        page_title = f"CloudKitchen Admin Tool - FoodPanda Executive Sales Summary Report{month_subtitle_suffix}"
+        header_title = "CloudKitchen Admin Tool - FoodPanda Executive Summary Report"
         header_subtitle = f"Interactive FoodPanda Branch & Outlet Sales Summary{month_subtitle_suffix}"
         badge_html = f'<span style="background: rgba(215, 15, 100, 0.2); color: #f472b6; border: 1px solid #d70f64; padding: 4px 12px; border-radius: 20px; font-size: 12px; font-weight: 700; display: inline-flex; align-items: center; gap: 6px;">{panda_mini_logo_html} FoodPanda Only</span>'
     else:
-        page_title = f"AirKitchen Pro - Executive Sales Summary Report{month_subtitle_suffix}"
-        header_title = "AirKitchen Executive Summary Report"
+        page_title = f"CloudKitchen Admin Tool - Executive Sales Summary Report{month_subtitle_suffix}"
+        header_title = "CloudKitchen Admin Tool - Executive Summary Report"
         header_subtitle = f"Interactive Consolidated Grab & FoodPanda Branch Sales Summary{month_subtitle_suffix}"
         badge_html = '<span style="background: rgba(56, 189, 248, 0.15); color: #38bdf8; border: 1px solid rgba(56, 189, 248, 0.4); padding: 4px 12px; border-radius: 20px; font-size: 12px; font-weight: 700; display: inline-flex; align-items: center; gap: 6px;">Consolidated Report</span>'
 
@@ -2229,7 +2229,7 @@ def create_report_page():
                 st.download_button(
                     label=f"Download All Months in 1 HTML File ({' & '.join(combined_avail_months)})",
                     data=all_comb_master_bytes,
-                    file_name=f"AirKitchen_All_Months_Executive_Report_{selected_combined_branch.replace(' ', '_')}.html",
+                    file_name=f"CloudKitchen_All_Months_Executive_Report_{selected_combined_branch.replace(' ', '_')}.html",
                     mime="text/html",
                     help="Interactive all-in-one HTML report containing all detected months with side-by-side tables and live in-file month switcher (view all months together or individually)!",
                     key="btn_dl_all_combined_html_master",
@@ -2293,7 +2293,7 @@ def create_report_page():
                     st.download_button(
                         label=f"Download Web Report (.html) ({target_m})",
                         data=html_bytes,
-                        file_name=f"AirKitchen_Executive_Report_{clean_m_str}_{selected_combined_branch.replace(' ', '_')}.html",
+                        file_name=f"CloudKitchen_Executive_Report_{clean_m_str}_{selected_combined_branch.replace(' ', '_')}.html",
                         mime="text/html",
                         help="Interactive standalone webpage for executive presentation!",
                         key=f"btn_dl_interactive_html_{c_idx}"
@@ -2303,7 +2303,7 @@ def create_report_page():
 
 if __name__ == "__main__":
     st.set_page_config(
-        page_title="Create Report - AirKitchen",
+        page_title="Create Report - CloudKitchen Admin Tool",
         page_icon=None,
         layout="wide"
     )

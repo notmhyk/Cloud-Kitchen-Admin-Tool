@@ -1,6 +1,6 @@
 @echo off
 chcp 65001 > nul
-title AirKitchen - Report Maker
+title CloudKitchen Admin Tool
 cd /d "%~dp0"
 
 set PYTHONIOENCODING=utf-8

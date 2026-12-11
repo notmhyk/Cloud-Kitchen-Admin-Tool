@@ -2,8 +2,8 @@ import streamlit as st
 import os
 
 def dashboard_page():
-    st.title("AirKitchen Dashboard")
-    st.markdown("Welcome to **AirKitchen Pro** — your central hub for Grab and FoodPanda sales analytics and report generation.")
+    st.title("CloudKitchen Admin Tool Dashboard")
+    st.markdown("Welcome to **CloudKitchen Admin Tool** — your central hub for Grab and FoodPanda sales analytics and report generation.")
     
     st.divider()
     
@@ -66,12 +66,12 @@ def dashboard_page():
 if __name__ == "__main__":
     from PIL import Image
     try:
-        icon = Image.open("images/AirKitchen.jpg")
+        icon = Image.open("images/CloudKitchen.jpg")
     except Exception:
         icon = None
         
     st.set_page_config(
-        page_title="Dashboard - AirKitchen",
+        page_title="Dashboard - CloudKitchen Admin Tool",
         page_icon=icon,
         layout="wide",
         initial_sidebar_state="expanded"
