@@ -38,3 +38,8 @@ mapping/mapping proj.csv
 .env
 .env.*
 .streamlit/secrets.toml
+
+# Web build & dependencies
+web/node_modules/
+web/dist/
+web/.wrangler/
